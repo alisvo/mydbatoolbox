@@ -24,6 +24,11 @@ LOG_DIR="${ORACLE_BASE}/log"
 SQL_SCRIPT="monitoring.sql"
 ORATAB="/etc/oratab"
 
+# A hung database would hang sqlplus - and with it this script - forever: no
+# mail at all. sqlplus is killed after this many seconds and a mail says so.
+# Set to 0 to disable.
+SQLPLUS_TIMEOUT_SEC=600
+
 # Housekeeping: delete rotated alert logs older than N days.
 # Set to 0 to keep everything forever.
 LOG_RETENTION_DAYS=30
@@ -196,15 +201,46 @@ monitor_instance() {
     export PATH="${ORACLE_HOME}/bin:${BASE_PATH}"
 
     local db_log="${LOG_DIR}/db_result_${ORACLE_SID}.html"
+    local runner=()
 
     echo "[INFO] Checking ${ORACLE_SID} (ORACLE_HOME=${ORACLE_HOME}, release ${MON_VERSION})"
+
+    # timeout sends TERM after SQLPLUS_TIMEOUT_SEC and KILL 30 seconds later.
+    if [[ "$SQLPLUS_TIMEOUT_SEC" -gt 0 ]] && command -v timeout >/dev/null 2>&1; then
+        runner=(timeout -k 30 "$SQLPLUS_TIMEOUT_SEC")
+    fi
 
     # The exit code is kept: if sqlplus cannot start at all there is nothing in
     # the log for grep to find, and a silent monitoring script is worse than a
     # noisy one. stdin comes from /dev/null so sqlplus can never read the
-    # instance list that feeds the loop below.
-    sqlplus -s / as sysdba @"${SQL_SCRIPT}" > "$db_log" 2>&1 < /dev/null
+    # instance list that feeds the loop below. 9>&- closes the lock file for
+    # sqlplus: a server process it leaves behind must not keep holding the lock
+    # and silently block every later run.
+    "${runner[@]}" sqlplus -s / as sysdba @"${SQL_SCRIPT}" > "$db_log" 2>&1 < /dev/null 9>&-
     SQLPLUS_RC=$?
+
+    # A sqlplus that failed before printing the report (logon denied, hung at
+    # connect and killed) leaves no <html> line. send_alert keeps only what
+    # follows <html>, so the mail would arrive EMPTY. Wrap the raw output so the
+    # mail shows what sqlplus said.
+    if ! grep -q '<html>' "$db_log"; then
+        local raw="${db_log}.raw"
+        mv "$db_log" "$raw"
+        {
+            printf '<html><body><h2>Database Health Report: %s on %s</h2>\n' "$ORACLE_SID" "$HOST_SHORT"
+            printf '<p>sqlplus exited with code %s before printing the report. Its output:</p><pre>\n' "$SQLPLUS_RC"
+            sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' "$raw"
+            printf '</pre>\n<span style="color:#777">monitoring release %s</span></body></html>\n' "$MON_VERSION"
+        } > "$db_log"
+        rm -f "$raw"
+    fi
+
+    # 124 = killed by TERM, 137 = still alive after TERM and killed by KILL
+    if [[ "$SQLPLUS_RC" -eq 124 || "$SQLPLUS_RC" -eq 137 ]]; then
+        echo "[ERROR] ${ORACLE_SID}: sqlplus did not finish within ${SQLPLUS_TIMEOUT_SEC}s and was killed."
+        printf '<hr><p style="color:#b00000"><b>sqlplus did not finish within %s seconds and was killed.</b> The database may be hung and the report above is incomplete. SEND_MAIL</p>\n' \
+               "$SQLPLUS_TIMEOUT_SEC" >> "$db_log"
+    fi
 
     send_alert "[Warning] DB Health Alert: ${ORACLE_SID} @ ${HOST_SHORT}" "$db_log"
 }
@@ -228,6 +264,20 @@ report_problem() {
 cd "$ORACLE_BASE" || exit 1
 
 TARGET_SID="$1"
+
+# One run at a time per target. A run that is still busy (many instances, a
+# slow database) and the next cron run would otherwise overlap. Lock files are
+# per target, so separate crontab lines for different SIDs never block each
+# other. sqlplus' timeout bounds how long a run can hold the lock.
+LOCK_FILE="${LOG_DIR}/.monitoring_${TARGET_SID:-ALL}.lock"
+if command -v flock >/dev/null 2>&1; then
+    exec 9>"$LOCK_FILE"
+    if ! flock -n 9; then
+        echo "[WARN] Previous run for ${TARGET_SID:-all instances} is still active, skipping this run."
+        exit 0
+    fi
+fi
+
 INSTANCES=$(list_running_instances)
 
 # 1. Decide which instances to check
