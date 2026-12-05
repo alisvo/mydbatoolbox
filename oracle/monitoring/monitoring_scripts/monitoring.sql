@@ -10,27 +10,51 @@
 -- On every change: bump it, describe the change in the block below, and move
 -- the previous block to the top of CHANGELOG.txt.
 -- =============================================================================
-DEFINE mon_version = "2.5.0"
+DEFINE mon_version = "2.6.0"
 
 -- -----------------------------------------------------------------------------
 -- THIS RELEASE ONLY - full history is in CHANGELOG.txt
 -- -----------------------------------------------------------------------------
--- 2.5.0  2026-12-05
---        + monitoring.sh: no ORACLE_SID / ORACLE_HOME to configure any more.
---          Without an argument it checks every running DB instance on the host
---          (ora_pmon_<SID> processes) and finds each ORACLE_HOME from the pmon
---          binary (/proc/<pid>/exe), falling back to /etc/oratab. One crontab
---          line covers the whole host. A SID argument still limits the run to
---          that instance, and mails when that instance is not running.
---        + Merged in from the retired oracle/monitoring/db_monitoring.sh and
---          monitoring.sql (both removed):
---            - PGA check rewritten: pga_aggregate_limit first (hard limit,
---              90%), then memory_target (AMM, 95%), then pga_aggregate_target.
---              Parameters are read per instance and the top PGA session is
---              reported. The old loop assumed inst_id 1..N, read the local
---              instance's parameters for every node and ignored
---              pga_aggregate_limit.
---            - New backup check: no archivelog backup in 5 hours (PRIMARY).
+-- 2.6.0  2026-12-05
+--        + RAC: one mail per issue instead of one per node. Database-wide
+--          checks (tablespace, ASM, FRA, backups, blocking sessions, Data
+--          Guard) run on one reporting instance only: the redo apply (MRP)
+--          instance on a standby, otherwise the lowest inst_id that is up.
+--          PGA and parameter limits now report the local instance only; every
+--          instance runs its own copy. Single instance: no change.
+--        + RAC Data Guard: MRP / RFS are looked up in GV$MANAGED_STANDBY and
+--          primary destinations in GV$ARCHIVE_DEST(_STATUS), so a process or
+--          destination on another node is no longer missed or falsely
+--          reported as missing.
+--        + Tablespace check reads CDB_TABLESPACE_USAGE_METRICS: every open PDB
+--          is covered (DBA_DATA_FILES in the root only saw the root), UNDO and
+--          TEMP are excluded by type instead of by name, and usage can no
+--          longer exceed 100% when maxbytes < bytes. Works on non-CDB too.
+--        + Backup: "no DB backup" counted 'DATABASE FULL', which does not
+--          exist (the value is 'DB FULL'), and CONTROLFILE, which could hide a
+--          missing database backup. Now 'DB FULL' and 'DB INCR'.
+--        + Backup: failed jobs are matched on END time, so a long job that
+--          started more than an hour ago and failed just now is reported.
+--        + monitoring.sh: sqlplus runs under timeout (SQLPLUS_TIMEOUT_SEC) and
+--          mails when it is killed; flock stops overlapping runs; a sqlplus
+--          failure before the report starts no longer sends an empty mail.
+--        + New DEFINE backup_on_role (default PRIMARY): the role on which
+--          "no recent backup" is checked. Set it to PHYSICAL STANDBY when
+--          backups are taken on the standby - their records exist only in the
+--          standby controlfile, so the primary alerted forever.
+--        + Tested on a 19c CDB Data Guard lab (primary, Active Data Guard
+--          standby, mounted standby). Fixed there:
+--            - Blocking: the locked object was looked up in the root's
+--              DBA_OBJECTS, so a PDB table was reported as an unrelated SYS
+--              view. Now CDB_OBJECTS with the session's con_id, plus the PDB.
+--            - Parameter limits: ORA-01722 on a MOUNTED standby on every run
+--              (also in 2.4.1) - ' UNLIMITED' limits of other resources were
+--              divided before the resource_name filter. Conversion made safe.
+--            - PGA: GV$PGASTAT reads 0 on a MOUNTED database, so the check was
+--              blind there. The live GV$PROCESS total is used as well.
+--            - Tablespace: skipped on a physical standby with a note. The
+--              usage metrics view is empty on Active Data Guard, and the
+--              datafiles are the primary's anyway.
 -- -----------------------------------------------------------------------------
 
 -- 1. SETUP (HTML IS OFF INITIALLY)
@@ -77,6 +101,13 @@ SET MARKUP HTML OFF
 --                         this gate they would mail 48 times a day. The window is
 --                         30 minutes wide = exactly one cron run, whatever minute
 --                         the crontab entry actually fires on. DB server time.
+-- backup_on_role        : the database role on which RMAN backups are TAKEN, and
+--                         so the only role on which "no recent backup" is
+--                         checked. Backup records live in the controlfile of the
+--                         database that took them: when backups are offloaded
+--                         to the standby, the primary never sees them and would
+--                         alert forever. Set to PHYSICAL STANDBY in that case.
+DEFINE backup_on_role = "PRIMARY"
 DEFINE dg_daily_from = "'0800'"
 DEFINE dg_daily_to = "'0829'"
 DEFINE dg_msg_severity = "'Error','Fatal'"
@@ -127,6 +158,27 @@ SELECT CASE
        END dg_enabled
   FROM dual;
 
+-- -----------------------------------------------------------------------------
+-- 2c. REPORTING INSTANCE (RAC)
+--     The same script runs on every RAC node. Database-wide checks (space,
+--     backups, blocking sessions, Data Guard) would otherwise mail once per
+--     node, so they run on ONE instance only: on a standby the instance running
+--     redo apply (MRP), otherwise the lowest inst_id that is up. Instance-level
+--     checks (PGA, parameter limits, archiver) run on every instance, and each
+--     instance reports only itself.
+--     On a single-instance database this instance is always the reporting one,
+--     so every check runs exactly as before.
+-- -----------------------------------------------------------------------------
+COLUMN report_inst    NEW_VALUE report_inst    NOPRINT;
+COLUMN is_report_inst NEW_VALUE is_report_inst NOPRINT;
+SELECT TO_CHAR(r.report_inst) report_inst,
+       CASE WHEN r.report_inst = TO_NUMBER(SYS_CONTEXT('USERENV', 'INSTANCE'))
+            THEN 'YES' ELSE 'NO'
+       END is_report_inst
+  FROM (SELECT NVL((SELECT MIN(inst_id) FROM gv$managed_standby WHERE process LIKE 'MRP%'),
+                   (SELECT MIN(inst_id) FROM gv$instance)) report_inst
+          FROM dual) r;
+
 -- 3. MANUALLY PRINT HTML HEADER & CSS
 -- We print this manually so SQLPlus doesn't add <br> tags inside the CSS
 PROMPT <html>
@@ -149,6 +201,7 @@ PROMPT <br><b>Date:</b> &current_date
 -- NOTE: never write HTML entities such as the ampersand-nbsp form in a PROMPT
 -- line - SQLPlus would treat it as a substitution variable and stop to prompt.
 PROMPT <br><b>Role:</b> &db_role | <b>Open Mode:</b> &db_open_mode | <b>Data Guard:</b> &dg_enabled
+PROMPT <br><b>Database-wide checks run on instance:</b> &report_inst (this one: &is_report_inst)
 PROMPT <br><span style='color:#777'>monitoring release &mon_version</span>
 PROMPT <hr>
 
@@ -163,69 +216,84 @@ SET MARKUP HTML ON HEAD "" BODY "" TABLE "border='1'" ENTMAP OFF
 PROMPT <h3>Tablespace Usage (>90%)</h3>
 PROMPT <div class='log-text'><pre>
 
--- Tablespace usage needs DBA_DATA_FILES / DBA_FREE_SPACE, and those are only
--- readable when the database is OPEN. On a MOUNTED physical standby a static
--- reference would raise ORA-01219 at PARSE time - a runtime IF cannot prevent
--- that, which is why the query is opened with dynamic SQL. The block simply
--- returns before touching the dictionary when the database is not open.
+-- Source: CDB_TABLESPACE_USAGE_METRICS. Usage is measured against the MAXIMUM
+-- size (autoextend included), PERMANENT tablespaces only (UNDO and TEMP are
+-- excluded by type, not by name).
+--   * CDB    : connected to the root, so every open PDB is covered; the
+--              CONTAINER column says which one. PDB$SEED is left out.
+--   * non-CDB: CDB_ views exist there too (12c+) and show the database itself.
+-- The view is refreshed by MMON every few minutes, close enough for a 30 min run.
+--
+-- Dictionary views are only readable when the database is OPEN. On a MOUNTED
+-- physical standby a static reference would raise ORA-01219 at PARSE time - a
+-- runtime IF cannot prevent that, which is why the query is opened with
+-- dynamic SQL. The block returns before touching the dictionary when the
+-- database is not open.
 DECLARE
    TYPE t_refcur IS REF CURSOR;
    c_ts      t_refcur;
    v_sql     VARCHAR2(4000);
-   v_name    VARCHAR2(60);
-   v_alloc   NUMBER;
-   v_free    NUMBER;
+   v_con     VARCHAR2(128);
+   v_name    VARCHAR2(128);
+   v_used    NUMBER;
    v_max     NUMBER;
    v_pct     NUMBER;
    v_header  BOOLEAN := FALSE;
 BEGIN
+   IF TRIM('&is_report_inst') <> 'YES' THEN
+      DBMS_OUTPUT.PUT_LINE('Skipped: database-wide check, reported by instance &report_inst');
+      RETURN;
+   END IF;
+
+   -- A physical standby has the same datafiles as its primary, so the primary
+   -- reports their usage. On an Active Data Guard standby the usage metrics are
+   -- not computed at all (the view returns no rows - verified in the lab), so
+   -- running the query there would only produce a silently empty section.
+   IF TRIM('&db_role') = 'PHYSICAL STANDBY' THEN
+      DBMS_OUTPUT.PUT_LINE('Skipped: physical standby, tablespace usage is checked on the primary.');
+      RETURN;
+   END IF;
+
    IF TRIM('&db_open_mode') NOT LIKE 'READ%' THEN
       DBMS_OUTPUT.PUT_LINE('Skipped: database is not open, dictionary views are not available.');
       RETURN;
    END IF;
 
    v_sql :=
-      'SELECT a1.tablespace_name,
-              a1.size_mb,
-              NVL(a2.free_mb, 0),
-              a1.max_size_mb,
-              NVL(ROUND((a1.size_mb - NVL(a2.free_mb,0)) * 100 / a1.max_size_mb, 2), 100)
-         FROM (SELECT b.tablespace_name,
-                      SUM(b.max_size_mb) max_size_mb,
-                      SUM(b.size_mb)     size_mb
-                 FROM (SELECT tablespace_name,
-                              CASE WHEN a.maxbytes = 0 THEN ROUND(BYTES/1024/1024, 2)
-                                   WHEN a.maxbytes > 0 THEN ROUND(maxbytes/1024/1024, 2)
-                              END max_size_mb,
-                              ROUND(BYTES/1024/1024, 2) size_mb
-                         FROM dba_data_files a) b
-                GROUP BY b.tablespace_name) a1,
-              (SELECT tablespace_name, ROUND(SUM(bytes)/1024/1024, 2) free_mb
-                 FROM dba_free_space
-                GROUP BY tablespace_name) a2
-        WHERE a1.tablespace_name = a2.tablespace_name(+)
-          AND a1.tablespace_name NOT IN (''UNDOTBS1'',''UNDOTBS2'')
-          AND NVL(ROUND((a1.size_mb - NVL(a2.free_mb,0)) * 100 / a1.max_size_mb, 2), 100) > 90
-        ORDER BY 5 DESC';
+      'SELECT NVL(c.name, ''-''),
+              m.tablespace_name,
+              ROUND(m.used_space      * t.block_size / 1024 / 1024),
+              ROUND(m.tablespace_size * t.block_size / 1024 / 1024),
+              ROUND(m.used_percent, 2)
+         FROM cdb_tablespace_usage_metrics m
+         JOIN cdb_tablespaces t
+           ON t.con_id          = m.con_id
+          AND t.tablespace_name = m.tablespace_name
+         LEFT JOIN v$containers c
+           ON c.con_id = m.con_id
+        WHERE t.contents = ''PERMANENT''
+          AND NVL(c.name, ''-'') <> ''PDB$SEED''
+          AND m.used_percent > 90
+        ORDER BY m.used_percent DESC';
 
    OPEN c_ts FOR v_sql;
    LOOP
-      FETCH c_ts INTO v_name, v_alloc, v_free, v_max, v_pct;
+      FETCH c_ts INTO v_con, v_name, v_used, v_max, v_pct;
       EXIT WHEN c_ts%NOTFOUND;
 
       IF NOT v_header THEN
-         DBMS_OUTPUT.PUT_LINE(RPAD('TABLESPACE', 32) || LPAD('ALLOC_MB', 14)
-                           || LPAD('FREE_MB', 14) || LPAD('MAX_MB', 14)
+         DBMS_OUTPUT.PUT_LINE(RPAD('CONTAINER', 20) || RPAD('TABLESPACE', 32)
+                           || LPAD('USED_MB', 14) || LPAD('MAX_MB', 14)
                            || LPAD('PCT_USED', 10));
-         DBMS_OUTPUT.PUT_LINE(RPAD('-', 84, '-'));
+         DBMS_OUTPUT.PUT_LINE(RPAD('-', 90, '-'));
          v_header := TRUE;
       END IF;
 
-      DBMS_OUTPUT.PUT_LINE(RPAD(v_name, 32)
-                        || LPAD(TO_CHAR(v_alloc, '99999999990'), 14)
-                        || LPAD(TO_CHAR(v_free,  '99999999990'), 14)
-                        || LPAD(TO_CHAR(v_max,   '99999999990'), 14)
-                        || LPAD(TO_CHAR(v_pct,   '990.99'), 10)
+      DBMS_OUTPUT.PUT_LINE(RPAD(v_con, 20)
+                        || RPAD(v_name, 32)
+                        || LPAD(TO_CHAR(v_used, '99999999990'), 14)
+                        || LPAD(TO_CHAR(v_max,  '99999999990'), 14)
+                        || LPAD(TO_CHAR(v_pct,  '990.99'), 10)
                         || '   SEND_MAIL');
    END LOOP;
    CLOSE c_ts;
@@ -241,6 +309,7 @@ select NAME, STATE, TOTAL_MB, USABLE_FILE_MB,
   from v$asm_diskgroup
 where 100 - ROUND(USABLE_FILE_MB*100/TOTAL_MB) > 90
   and NAME IN ('DATA','FRA')
+  and TRIM('&is_report_inst') = 'YES'
 order by 100 - ROUND(USABLE_FILE_MB*100/TOTAL_MB) desc;
 
 
@@ -253,6 +322,7 @@ SELECT name,
        'SEND_MAIL' mail_check
   FROM v$recovery_file_dest
 WHERE decode( nvl( space_used, 0), 0, 0, ceil ( ( ( space_used - space_reclaimable ) / space_limit) * 100) ) > 90
+  AND TRIM('&is_report_inst') = 'YES'
 ORDER BY name;
 
 
@@ -266,13 +336,17 @@ SELECT NVL(object_type, operation) operation,
        'SEND_MAIL' mail_check
   FROM v$rman_status
  WHERE operation != 'RMAN'
-   AND start_time >= SYSDATE - 1/24
+   -- By END time: a long backup that started hours ago and failed just now must
+   -- still be reported. Still-running rows (no end time yet) count as now.
+   AND NVL(end_time, SYSDATE) >= SYSDATE - 1/24
    AND output_device_type IS NOT NULL
    AND status NOT IN ('COMPLETED', 'RUNNING', 'COMPLETED WITH WARNINGS', 'RUNNING WITH WARNINGS')
+   AND TRIM('&is_report_inst') = 'YES'
 UNION ALL
--- "No recent backup" is checked on the PRIMARY only - backups are taken there,
--- and a standby controlfile can still carry stale RMAN records inherited from
--- the primary, which made this fire on one standby and not on another.
+-- "No recent backup" is checked only on the role where backups are taken
+-- (backup_on_role, PRIMARY by default). Checking every role does not work: a
+-- standby controlfile can still carry stale RMAN records inherited from the
+-- primary, which made this fire on one standby and not on another.
 --
 -- The role test and the NVL both sit in the OUTER query on purpose:
 --   * the inline view always returns exactly one row (aggregate, no GROUP BY),
@@ -289,9 +363,13 @@ SELECT 'BACKUP DOESNT EXIST' operation, 0, 0, 0,
   FROM (SELECT MAX(end_time) last_backup
           FROM v$rman_status
          WHERE operation LIKE 'BACKUP%'
-           AND OBJECT_TYPE IN ('DB INCR','DATABASE FULL','CONTROLFILE')
+           -- 'DB FULL' = BACKUP DATABASE, 'DB INCR' = incremental level 0/1.
+           -- A controlfile-only backup is NOT a database backup and must not
+           -- hide a missing one, so CONTROLFILE is deliberately not listed.
+           AND object_type IN ('DB FULL', 'DB INCR')
            AND status IN ('COMPLETED', 'COMPLETED WITH WARNINGS'))
- WHERE TRIM('&db_role') = 'PRIMARY'
+ WHERE TRIM('&db_role') = '&backup_on_role'
+   AND TRIM('&is_report_inst') = 'YES'
    AND NVL(last_backup, DATE '1900-01-01') < SYSDATE - 1
 UNION ALL
 -- Same shape as the check above (role test and NVL in the outer query), for
@@ -305,7 +383,8 @@ SELECT 'ARCHIVELOG BACKUP MISSING > 5h' operation, 0, 0, 0,
          WHERE operation LIKE 'BACKUP%'
            AND object_type LIKE 'ARCHIVELOG%'
            AND status IN ('COMPLETED', 'COMPLETED WITH WARNINGS'))
- WHERE TRIM('&db_role') = 'PRIMARY'
+ WHERE TRIM('&db_role') = '&backup_on_role'
+   AND TRIM('&is_report_inst') = 'YES'
    AND NVL(last_backup, DATE '1900-01-01') < SYSDATE - 5/24;
 
 
@@ -320,6 +399,7 @@ PROMPT <div class='log-text'><pre>
 --                                        the SGA in use (AMM)
 --   3) pga_aggregate_target SOFT_TARGET alert when it is exceeded
 -- Only gv$ views are used, so the block also runs on a MOUNTED standby.
+-- Instance-level check: each RAC instance reports only itself.
 DECLARE
     pga_target_mb   NUMBER;
     pga_limit_mb    NUMBER;
@@ -331,8 +411,9 @@ DECLARE
     effective_limit NUMBER;
     is_danger       BOOLEAN;
 BEGIN
-    -- Loop over the real inst_id values (RAC-safe, gaps allowed)
-    FOR i IN (SELECT inst_id FROM gv$instance ORDER BY inst_id) LOOP
+    -- This instance only (the other RAC instances run their own copy)
+    FOR i IN (SELECT inst_id FROM gv$instance
+               WHERE inst_id = TO_NUMBER(SYS_CONTEXT('USERENV', 'INSTANCE'))) LOOP
 
         -- Parameters of THIS instance (bytes -> MB)
         SELECT ROUND(TO_NUMBER(value)/1024/1024, 0)
@@ -353,12 +434,18 @@ BEGIN
          WHERE name = 'pga_aggregate_limit'
            AND inst_id = i.inst_id;
 
-        -- Current usage
-        SELECT ROUND(value/1024/1024, 0)
+        -- Current usage. GV$PGASTAT is not maintained while the database is
+        -- only MOUNTED (verified in the lab: 0 bytes on a mounted standby with
+        -- 300+ MB really allocated), so the live per-process total from
+        -- GV$PROCESS is taken as well and the larger of the two is used.
+        SELECT ROUND(GREATEST(
+                   NVL((SELECT value FROM gv$pgastat
+                         WHERE name = 'total PGA allocated' AND inst_id = i.inst_id), 0),
+                   NVL((SELECT SUM(pga_alloc_mem) FROM gv$process
+                         WHERE inst_id = i.inst_id), 0)
+               ) / 1024 / 1024, 0)
           INTO pga_alloc_mb
-          FROM gv$pgastat
-         WHERE name = 'total PGA allocated'
-           AND inst_id = i.inst_id;
+          FROM dual;
 
         is_danger       := FALSE;
         effective_limit := NULL;
@@ -400,7 +487,7 @@ BEGIN
             );
 
             FOR r IN (
-                SELECT s.sid, s.serial#, NVL(s.username, '(background)') AS username,
+                SELECT s.sid, s.serial#, NVL(s.username, 'background') AS username,
                        ROUND(p.pga_alloc_mem/1024/1024, 2) pga_mb
                   FROM gv$process p
                   JOIN gv$session s
@@ -431,9 +518,15 @@ DECLARE
    -- DBA_OBJECTS is looked up with dynamic SQL so that this block still
    -- COMPILES on a MOUNTED physical standby (static reference would raise
    -- ORA-01219 at compile time and mail a false alert every 30 minutes).
-   v_object   VARCHAR2(300);
+   v_object   VARCHAR2(600);
 BEGIN
    DBMS_OUTPUT.enable(1000000);
+
+   -- Database-wide check: gv$session already shows every RAC instance.
+   IF TRIM('&is_report_inst') <> 'YES' THEN
+      DBMS_OUTPUT.put_line('Skipped: database-wide check, reported by instance &report_inst');
+      RETURN;
+   END IF;
 
    FOR do_loop IN (
         SELECT
@@ -497,7 +590,8 @@ BEGIN
                     s.event,
                     s.sql_id,
                     s.program,
-                    s.row_wait_obj#   AS obj_id
+                    s.row_wait_obj#   AS obj_id,
+                    s.con_id          AS con_id
                 FROM gv$session s
                 WHERE s.blocking_session_status = 'VALID'
                   AND s.blocking_instance = do_loop.inst
@@ -518,13 +612,22 @@ BEGIN
                 DBMS_OUTPUT.put_line('      Wait Event   : ' || next_loop.event);
                 DBMS_OUTPUT.put_line('      Program      : ' || next_loop.program);
 
+                -- Object ids are only unique WITHIN a container. In a CDB the
+                -- blocked session usually sits in a PDB, and looking its id up
+                -- in the root's DBA_OBJECTS returned an unrelated root object
+                -- (seen in the lab: a PDB table reported as a SYS view). So the
+                -- lookup goes to CDB_OBJECTS with the session's own con_id.
+                -- Non-CDB: both con_ids are 0, so the same query works there.
                 v_object := NULL;
                 IF NVL(next_loop.obj_id, -1) > 0 THEN
                    BEGIN
                       EXECUTE IMMEDIATE
-                         'SELECT owner || ''.'' || object_name || '' ('' || object_type || '')'' '
-                      || '  FROM dba_objects WHERE object_id = :1 AND ROWNUM = 1'
-                         INTO v_object USING next_loop.obj_id;
+                         'SELECT o.owner || ''.'' || o.object_name || '' ('' || o.object_type || '')'''
+                      || '       || DECODE(o.con_id, 0, NULL, '' in '' || c.name)'
+                      || '  FROM cdb_objects o'
+                      || '  LEFT JOIN v$containers c ON c.con_id = o.con_id'
+                      || ' WHERE o.object_id = :1 AND o.con_id = :2 AND ROWNUM = 1'
+                         INTO v_object USING next_loop.obj_id, next_loop.con_id;
                    EXCEPTION
                       WHEN OTHERS THEN v_object := NULL;
                    END;
@@ -551,11 +654,22 @@ PROMPT </pre></div>
 
 PROMPT <h3>Parameter Limits (>90%)</h3>
 
+-- LIMIT_VALUE is VARCHAR2 and reads ' UNLIMITED' on most other resources.
+-- Oracle does not promise to apply the resource_name filter before the
+-- division, and on a MOUNTED standby it did not: ORA-01722 on every run (seen
+-- in the lab, in 2.4.1 as well). The conversion is therefore made safe, so a
+-- non-numeric limit simply yields NULL.
+-- Instance-level check: each RAC instance reports only itself.
 select inst_id, resource_name, current_utilization, max_utilization, limit_value,
-       round(((current_utilization / limit_value)*100)) current_pct,
+       round(pct) current_pct,
        'SEND_MAIL' mail_check
-from gv$resource_limit
-where resource_name in ('sessions', 'processes') and ((current_utilization / limit_value)*100) > 90;
+  from (select inst_id, resource_name, current_utilization, max_utilization, limit_value,
+               current_utilization * 100
+                 / NULLIF(TO_NUMBER(limit_value DEFAULT NULL ON CONVERSION ERROR), 0) pct
+          from gv$resource_limit
+         where resource_name in ('sessions', 'processes')
+           and inst_id = TO_NUMBER(SYS_CONTEXT('USERENV', 'INSTANCE')))
+ where pct > 90;
 
 
 PROMPT <h3>Archiver Status</h3>
@@ -586,24 +700,30 @@ SELECT db_unique_name,
        force_logging,
        flashback_on
   FROM v$database
- WHERE TRIM('&dg_enabled') = 'YES';
+ WHERE TRIM('&dg_enabled') = 'YES'
+   AND TRIM('&is_report_inst') = 'YES';
 
 
 PROMPT <h3 class='dg'>Data Guard Role and Process Checks</h3>
 SELECT dg_check, dg_detail, 'SEND_MAIL' mail_check
   FROM (
+        -- MRP and RFS are looked up in GV$MANAGED_STANDBY: on a RAC standby
+        -- MRP runs on one instance and RFS may run on another, so a local
+        -- V$ lookup would report them missing on the other nodes.
+        --
         -- Redo apply (MRP) is not running at all on the standby
         SELECT 'REDO APPLY IS NOT RUNNING (no MRP process)' dg_check,
                'Standby ' || (SELECT db_unique_name FROM v$database)
                           || ' - start with: ALTER DATABASE RECOVER MANAGED STANDBY DATABASE DISCONNECT FROM SESSION' dg_detail
           FROM dual
          WHERE TRIM('&db_role') = 'PHYSICAL STANDBY'
-           AND NOT EXISTS (SELECT 1 FROM v$managed_standby WHERE process LIKE 'MRP%')
+           AND NOT EXISTS (SELECT 1 FROM gv$managed_standby WHERE process LIKE 'MRP%')
         UNION ALL
         -- MRP exists but is in a state that means apply is not progressing
         SELECT 'REDO APPLY PROCESS IN BAD STATE: ' || m.process,
-               'status=' || m.status || ' thread=' || m.thread# || ' sequence=' || m.sequence#
-          FROM v$managed_standby m
+               'inst=' || m.inst_id || ' status=' || m.status
+                       || ' thread=' || m.thread# || ' sequence=' || m.sequence#
+          FROM gv$managed_standby m
          WHERE TRIM('&db_role') = 'PHYSICAL STANDBY'
            AND m.process LIKE 'MRP%'
            AND m.status NOT IN ('APPLYING_LOG', 'WAIT_FOR_LOG', 'IDLE')
@@ -613,7 +733,7 @@ SELECT dg_check, dg_detail, 'SEND_MAIL' mail_check
                'Check listener / tnsnames / log_archive_dest on the primary'
           FROM dual
          WHERE TRIM('&db_role') = 'PHYSICAL STANDBY'
-           AND NOT EXISTS (SELECT 1 FROM v$managed_standby WHERE process = 'RFS')
+           AND NOT EXISTS (SELECT 1 FROM gv$managed_standby WHERE process = 'RFS')
         UNION ALL
         -- Without standby redo logs real-time apply is impossible.
         -- Config-level finding: stays true until a DBA fixes it, so it is
@@ -666,7 +786,8 @@ SELECT dg_check, dg_detail, 'SEND_MAIL' mail_check
            AND TRIM('&dg_enabled') = 'YES'
            AND TO_CHAR(SYSDATE, 'HH24MI') BETWEEN &dg_daily_from AND &dg_daily_to
            AND force_logging <> 'YES'
-       );
+       )
+ WHERE TRIM('&is_report_inst') = 'YES';
 
 
 PROMPT <h3 class='dg'>Data Guard Lag (transport over &dg_transport_lag_min min / apply over &dg_apply_lag_min min)</h3>
@@ -691,8 +812,9 @@ SELECT dg_stat,
           FROM v$dataguard_stats
          WHERE TRIM('&db_role') = 'PHYSICAL STANDBY'
            AND name IN ('transport lag', 'apply lag'))
- WHERE (dg_stat = 'transport lag' AND lag_min > &dg_transport_lag_min)
-    OR (dg_stat = 'apply lag'     AND lag_min > &dg_apply_lag_min)
+ WHERE TRIM('&is_report_inst') = 'YES'
+   AND (   (dg_stat = 'transport lag' AND lag_min > &dg_transport_lag_min)
+        OR (dg_stat = 'apply lag'     AND lag_min > &dg_apply_lag_min))
  ORDER BY dg_stat;
 
 
@@ -703,7 +825,8 @@ SELECT thread#,
        high_sequence# - low_sequence# + 1 missing_logs,
        'SEND_MAIL' mail_check
   FROM v$archive_gap
- WHERE TRIM('&db_role') = 'PHYSICAL STANDBY';
+ WHERE TRIM('&db_role') = 'PHYSICAL STANDBY'
+   AND TRIM('&is_report_inst') = 'YES';
 
 
 PROMPT <h3 class='dg'>Data Guard Apply Sequence Gap (more than &dg_seq_gap logs)</h3>
@@ -717,6 +840,7 @@ SELECT thread#,
                MAX(CASE WHEN applied IN ('YES', 'IN-MEMORY') THEN sequence# END) max_applied_seq
           FROM v$archived_log
          WHERE TRIM('&db_role') = 'PHYSICAL STANDBY'
+           AND TRIM('&is_report_inst') = 'YES'
            AND resetlogs_change# = (SELECT resetlogs_change# FROM v$database)
          GROUP BY thread#)
  WHERE NVL(max_received_seq, 0) - NVL(max_applied_seq, 0) > &dg_seq_gap;
@@ -725,7 +849,10 @@ SELECT thread#,
 PROMPT <h3 class='dg'>Data Guard Transport Destinations (Primary)</h3>
 -- NOTE: V$ARCHIVE_DEST_STATUS has NO "target" column - that one lives on
 -- V$ARCHIVE_DEST. Standby destinations are therefore selected by dest_id.
-SELECT s.dest_id,
+-- GV$ on purpose: on a RAC primary every instance ships its own redo thread,
+-- so a destination can be broken on one instance and fine on another.
+SELECT s.inst_id,
+       s.dest_id,
        s.dest_name,
        s.destination,
        s.status,
@@ -735,13 +862,14 @@ SELECT s.dest_id,
        s.recovery_mode,
        SUBSTR(s.error, 1, 200) dest_message,
        'SEND_MAIL' mail_check
-  FROM v$archive_dest_status s
+  FROM gv$archive_dest_status s
  WHERE TRIM('&db_role') = 'PRIMARY'
+   AND TRIM('&is_report_inst') = 'YES'
    AND s.destination IS NOT NULL
-   AND s.dest_id IN (SELECT d.dest_id
-                       FROM v$archive_dest d
-                      WHERE d.target = 'STANDBY'
-                        AND d.destination IS NOT NULL)
+   AND (s.inst_id, s.dest_id) IN (SELECT d.inst_id, d.dest_id
+                                    FROM gv$archive_dest d
+                                   WHERE d.target = 'STANDBY'
+                                     AND d.destination IS NOT NULL)
    AND (s.status <> 'VALID' OR NVL(s.gap_status, 'NO GAP') <> 'NO GAP');
 
 

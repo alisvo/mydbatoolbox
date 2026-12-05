@@ -45,17 +45,28 @@ ASM (`asm_pmon_`), MGMTDB (`mdb_pmon_`) and APX instances are not database insta
 
 ## What It Monitors
 
-| Check | Alerts when | Runs on |
+| Check | Alerts when | Scope |
 |---|---|---|
-| 🗄️ Tablespace usage | A permanent tablespace is above **90%** of its maximum size (`UNDOTBS1` / `UNDOTBS2` excluded) | Open databases (skipped on a mounted standby) |
-| 💽 ASM disk groups | `DATA` or `FRA` usable space is below **10%** | ASM hosts |
-| 📼 Recovery area (FRA) | Non-reclaimable usage is above **90%** of the limit | All |
-| 🔄 RMAN backups | A backup job failed in the last hour; no DB backup in **24 hours**; no archivelog backup in **5 hours** | Failures: all · Missing backups: PRIMARY only |
-| 🧠 PGA usage | ≥ 90% of `pga_aggregate_limit`, or ≥ 95% of `memory_target` minus SGA (AMM), or above `pga_aggregate_target`; the top PGA session is reported | All instances (RAC) |
-| 🔒 Blocking sessions | A session has waited more than **300 seconds** on a blocker; the report lists the blocked sessions, the object and a ready `ALTER SYSTEM KILL SESSION` command | All instances (RAC) |
-| ⚙️ Parameter limits | `sessions` or `processes` utilization above **90%** | All instances (RAC) |
-| 📦 Archiver | Archiver `FAILED` or database status not `ACTIVE` | All |
-| 🛡️ Data Guard | See below | Databases in a Data Guard configuration |
+| 🗄️ Tablespace usage | A permanent tablespace is above **90%** of its maximum size (autoextend included). In a CDB every open PDB is covered and the report names the container | Database · primary / non-DG only (a physical standby has the same datafiles and is skipped with a note) |
+| 💽 ASM disk groups | `DATA` or `FRA` usable space is below **10%** | Database · ASM hosts |
+| 📼 Recovery area (FRA) | Non-reclaimable usage is above **90%** of the limit | Database |
+| 🔄 RMAN backups | A backup job failed in the last hour (by end time); no DB backup (`DB FULL` / `DB INCR`) in **24 hours**; no archivelog backup in **5 hours** | Database · missing backups: only on the role in `backup_on_role` (PRIMARY by default) |
+| 🔒 Blocking sessions | A session has waited more than **300 seconds** on a blocker; the report lists the blocked sessions, the object and a ready `ALTER SYSTEM KILL SESSION` command | Database (all RAC instances) |
+| 🧠 PGA usage | ≥ 90% of `pga_aggregate_limit`, or ≥ 95% of `memory_target` minus SGA (AMM), or above `pga_aggregate_target`; the top PGA session is reported | Instance |
+| ⚙️ Parameter limits | `sessions` or `processes` utilization above **90%** | Instance |
+| 📦 Archiver | Archiver `FAILED` or database status not `ACTIVE` | Instance |
+| 🛡️ Data Guard | See below | Database · Data Guard configurations only |
+
+### RAC: one mail per issue
+
+The script runs on every RAC node, but each issue is mailed once:
+
+- **Database-wide checks** run on one *reporting instance* only. On a standby that is the instance running redo apply (MRP); otherwise it is the lowest `inst_id` that is up. On the other instances these sections print `Skipped: database-wide check, reported by instance N` or stay empty.
+- **Instance checks** run on every instance, and each instance reports only itself.
+
+Every report header shows which instance runs the database-wide checks. On a single-instance database that is always the instance itself, so every check runs.
+
+> Install the crontab line on **every** RAC node. If the reporting instance's node does not run the script, the database-wide checks are not run at all.
 
 Blocking sessions whose blocker is a scheduler job (`(J%)` program) are shown as `DONT_MAIL`: visible in the report, but they do not trigger an email on their own.
 
@@ -65,13 +76,13 @@ All Data Guard checks return nothing on a database that is not part of a Data Gu
 
 | Check | Alerts when | Runs on |
 |---|---|---|
-| Redo apply | No MRP process, or MRP in a state where apply does not progress | Physical standby |
-| Redo transport | No RFS process (redo is not arriving) | Physical standby |
+| Redo apply | No MRP process on any instance, or MRP in a state where apply does not progress | Physical standby |
+| Redo transport | No RFS process on any instance (redo is not arriving) | Physical standby |
 | Lag | Transport lag > `dg_transport_lag_min` or apply lag > `dg_apply_lag_min` | Physical standby |
 | Archive gap | `v$archive_gap` has rows, or more than `dg_seq_gap` logs received but not applied | Physical standby |
 | Stale statistics | `v$dataguard_stats` not refreshed for `dg_stat_stale_min` minutes | Physical standby |
 | Protection level | Protection level differs from protection mode | Primary |
-| Transport destinations | A standby destination is not `VALID` or reports a gap | Primary |
+| Transport destinations | A standby destination is not `VALID` or reports a gap, on any instance | Primary |
 | Standby redo logs missing · Force logging off | Configuration findings, reported **once a day** (`dg_daily_from` – `dg_daily_to`) | Standby · Primary |
 | Data Guard messages | Informational only: recent `v$dataguard_status` messages are added to a mail that another check raised | All DG databases |
 
@@ -84,11 +95,14 @@ cron (every 30 min)
     │
     └─► monitoring.sh [ORACLE_SID]
             │
+            ├─► Lock (flock): skip if the previous run is still active
+            │
             ├─► Find running instances (ora_pmon_<SID>) and each ORACLE_HOME
             │
             ├─► For each instance:
-            │     ├─► sqlplus -s / as sysdba @monitoring.sql
-            │     │       └─► HTML report → log/db_result_<SID>.html
+            │     ├─► timeout SQLPLUS_TIMEOUT_SEC sqlplus -s / as sysdba @monitoring.sql
+            │     │       ├─► HTML report → log/db_result_<SID>.html
+            │     │       └─► Killed by timeout? → note in the report, mail it
             │     └─► send_alert()
             │           ├─► SEND_MAIL / ^ERROR / ^SP2- found, or sqlplus failed?
             │           │     └─► Build .eml (MIME + HTML) → curl → SMTP → DBA team
@@ -107,6 +121,7 @@ cron (every 30 min)
 ├── monitoring.sql
 ├── CHANGELOG.txt
 └── log/
+    ├── .monitoring_<SID|ALL>.lock        # Run lock, one per crontab target
     ├── db_result_<SID>.html              # Report of the current run (deleted if healthy)
     └── db_result_<SID>.html_<TIMESTAMP>  # Reports kept after an alert email
 ```
@@ -118,6 +133,7 @@ cron (every 30 min)
 - Oracle Database 19c+ (RAC and Data Guard aware; queries use `gv$` views)
 - Each database's `ORACLE_HOME` discoverable from its pmon process or listed in `/etc/oratab` (see [Overview](#overview))
 - `curl` installed with access to the SMTP relay
+- `timeout` (coreutils) and `flock` (util-linux), standard on RHEL. Without them the script still runs, but with no time limit or run lock
 - OS user `oracle` with SYSDBA privilege (for the `/ as sysdba` connection)
 - RHEL 7 / 8 / 9 (or compatible: OEL, CentOS Stream, Rocky Linux)
 
@@ -205,6 +221,7 @@ crontab -e
 | `LOG_DIR` | `${ORACLE_BASE}/log` | Reports and archived alerts |
 | `SQL_SCRIPT` | `monitoring.sql` | Report script, relative to `ORACLE_BASE` |
 | `ORATAB` | `/etc/oratab` | Fallback for finding an instance's `ORACLE_HOME` |
+| `SQLPLUS_TIMEOUT_SEC` | `600` | sqlplus is killed after this many seconds and a mail says so; `0` disables |
 | `LOG_RETENTION_DAYS` | `30` | Archived reports older than this are deleted; `0` keeps everything |
 | `MAX_MAIL_KB` | `512` | Mail body is cut beyond this size; `0` disables |
 | `EMAIL_TO` / `EMAIL_FROM` / `SMTP_URL` | | Mail settings |
@@ -225,6 +242,7 @@ Set with `DEFINE` lines at the top of the script. Never put an inline comment on
 | `block_max_blockers` | `20` | Maximum blocking sessions printed |
 | `block_max_blocked` | `10` | Maximum blocked sessions printed per blocker |
 | `dg_daily_from` / `dg_daily_to` | `'0800'` / `'0829'` | Daily window for configuration findings (DB server time) |
+| `backup_on_role` | `PRIMARY` | Role on which RMAN backups are taken; "no recent backup" is checked only there. Set to `PHYSICAL STANDBY` when backups run on the standby, because their records exist only in the standby's controlfile |
 
 ---
 
@@ -237,7 +255,9 @@ An email is sent for an instance **only when** one of these is true:
 | `SEND_MAIL` in the report | A check found an issue |
 | A line starting with `ERROR` | SQL\*Plus reported a failed statement or logon |
 | A line starting with `SP2-` | SQL\*Plus level failure, e.g. a missing script |
-| sqlplus exit code ≠ 0 | sqlplus could not run at all |
+| sqlplus exit code ≠ 0 | sqlplus could not run, or was killed by the timeout |
+
+If sqlplus fails before the report starts, for example when the logon is denied, the mail shows sqlplus' own output instead of an empty body.
 
 The match is case sensitive and anchored on purpose. Words such as "error" inside reported data, like a Data Guard message with severity `Error`, do not trigger a mail. If nothing matches, the report is deleted and **no email is sent**.
 
