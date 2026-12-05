@@ -1,0 +1,17 @@
+monitoring.sh + monitoring.sql - release history
+================================================
+Newest first. The current release is described in the header of
+monitoring.sql; when it is bumped, its block moves to the top of this file.
+Releases before 2.4.1 were not recorded in this repository.
+
+2.4.1  2026-09-14
+       + Row caps on the two unbounded sections, so no single incident can
+         produce a mail that is too large to read or to deliver:
+           dg_msg_max_rows     = 20  (v$dataguard_status; a note above the
+                                      table reports how many were suppressed)
+           block_max_blockers  = 20  (blocking sessions)
+           block_max_blocked   = 10  (blocked sessions listed per blocker)
+         Data Guard message text also trimmed from 250 to 200 chars.
+       + monitoring.sh: MAX_MAIL_KB (default 512) truncates the body if the
+         report is still oversized, and says so in the mail together with the
+         path of the full report kept in the log directory.

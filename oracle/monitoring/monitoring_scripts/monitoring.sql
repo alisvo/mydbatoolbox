@@ -10,22 +10,27 @@
 -- On every change: bump it, describe the change in the block below, and move
 -- the previous block to the top of CHANGELOG.txt.
 -- =============================================================================
-DEFINE mon_version = "2.4.1"
+DEFINE mon_version = "2.5.0"
 
 -- -----------------------------------------------------------------------------
 -- THIS RELEASE ONLY - full history is in CHANGELOG.txt
 -- -----------------------------------------------------------------------------
--- 2.4.1  2026-09-14
---        + Row caps on the two unbounded sections, so no single incident can
---          produce a mail that is too large to read or to deliver:
---            dg_msg_max_rows     = 20  (v$dataguard_status; a note above the
---                                       table reports how many were suppressed)
---            block_max_blockers  = 20  (blocking sessions)
---            block_max_blocked   = 10  (blocked sessions listed per blocker)
---          Data Guard message text also trimmed from 250 to 200 chars.
---        + monitoring.sh: MAX_MAIL_KB (default 512) truncates the body if the
---          report is still oversized, and says so in the mail together with the
---          path of the full report kept in the log directory.
+-- 2.5.0  2026-12-05
+--        + monitoring.sh: no ORACLE_SID / ORACLE_HOME to configure any more.
+--          Without an argument it checks every running DB instance on the host
+--          (ora_pmon_<SID> processes) and finds each ORACLE_HOME from the pmon
+--          binary (/proc/<pid>/exe), falling back to /etc/oratab. One crontab
+--          line covers the whole host. A SID argument still limits the run to
+--          that instance, and mails when that instance is not running.
+--        + Merged in from the retired oracle/monitoring/db_monitoring.sh and
+--          monitoring.sql (both removed):
+--            - PGA check rewritten: pga_aggregate_limit first (hard limit,
+--              90%), then memory_target (AMM, 95%), then pga_aggregate_target.
+--              Parameters are read per instance and the top PGA session is
+--              reported. The old loop assumed inst_id 1..N, read the local
+--              instance's parameters for every node and ignored
+--              pga_aggregate_limit.
+--            - New backup check: no archivelog backup in 5 hours (PRIMARY).
 -- -----------------------------------------------------------------------------
 
 -- 1. SETUP (HTML IS OFF INITIALLY)
@@ -287,53 +292,132 @@ SELECT 'BACKUP DOESNT EXIST' operation, 0, 0, 0,
            AND OBJECT_TYPE IN ('DB INCR','DATABASE FULL','CONTROLFILE')
            AND status IN ('COMPLETED', 'COMPLETED WITH WARNINGS'))
  WHERE TRIM('&db_role') = 'PRIMARY'
-   AND NVL(last_backup, DATE '1900-01-01') < SYSDATE - 1;
+   AND NVL(last_backup, DATE '1900-01-01') < SYSDATE - 1
+UNION ALL
+-- Same shape as the check above (role test and NVL in the outer query), for
+-- archivelog backups: none completed in the last 5 hours.
+SELECT 'ARCHIVELOG BACKUP MISSING > 5h' operation, 0, 0, 0,
+       last_backup start_time, SYSDATE end_time,
+       'MISSING' STATUS,
+       'SEND_MAIL' mail_check
+  FROM (SELECT MAX(end_time) last_backup
+          FROM v$rman_status
+         WHERE operation LIKE 'BACKUP%'
+           AND object_type LIKE 'ARCHIVELOG%'
+           AND status IN ('COMPLETED', 'COMPLETED WITH WARNINGS'))
+ WHERE TRIM('&db_role') = 'PRIMARY'
+   AND NVL(last_backup, DATE '1900-01-01') < SYSDATE - 5/24;
 
 
 -- 5. PL/SQL SECTIONS (Wrap in PRE tags manually)
 PROMPT <h3>High PGA Usage Check</h3>
 PROMPT <div class='log-text'><pre>
 
+-- Which limit PGA is compared against, per instance (first one that is set):
+--   1) pga_aggregate_limit  HARD_LIMIT  alert at >= 90%  (sessions get killed
+--                                        by Oracle when it is reached)
+--   2) memory_target        MEM_TARGET  alert at >= 95% of memory_target minus
+--                                        the SGA in use (AMM)
+--   3) pga_aggregate_target SOFT_TARGET alert when it is exceeded
+-- Only gv$ views are used, so the block also runs on a MOUNTED standby.
 DECLARE
-   SESSION_ID              NUMBER;
-   SESSION_SERIAL_NUMBER   NUMBER;
-   KOMUT                   VARCHAR2 (500);
-   PGA_AGGTA               NUMBER;
-   USED_PGA                NUMBER;
-   INSTANCE_ID             NUMBER;
-   MEM_TARGET              NUMBER;
-   SGA_SIZE                NUMBER;
-   NODE_COUNT              NUMBER;
-BEGIN
-   SELECT COUNT (INST_ID) INTO NODE_COUNT FROM gv$instance;
-   FOR INSTANCE_NUM IN 1 .. NODE_COUNT
-   LOOP
-      DECLARE
-         CURSOR C1 IS
-            SELECT a.* FROM (SELECT S.SID SESS_ID, S.SERIAL# SER_NO, S.INST_ID INS_ID
-                               FROM GV$PROCESS P, GV$SESSION S
-                              WHERE P.ADDR = S.PADDR AND S.INST_ID = INSTANCE_NUM
-                             ORDER BY P.PGA_ALLOC_MEM DESC) a
-             WHERE ROWNUM < 2;
-      BEGIN
-         SELECT ROUND (VALUE / 1024 / 1024, 0) INTO PGA_AGGTA FROM V$PARAMETER WHERE LOWER (NAME) = 'pga_aggregate_target';
-         SELECT ROUND (VALUE / 1024 / 1024, 0) INTO MEM_TARGET FROM V$PARAMETER WHERE NAME = 'memory_target';
-         SELECT ROUND (SUM (BYTES) / 1024 / 1024, 0) INTO SGA_SIZE FROM gv$sgastat WHERE name != 'free memory' AND INST_ID = INSTANCE_NUM;
-         SELECT ROUND (VALUE / 1024 / 1024, 0) INTO USED_PGA FROM GV$PGASTAT WHERE name = 'total PGA allocated' AND INST_ID = INSTANCE_NUM;
+    pga_target_mb   NUMBER;
+    pga_limit_mb    NUMBER;
+    mem_target_mb   NUMBER;
+    sga_used_mb     NUMBER;
+    pga_alloc_mb    NUMBER;
 
-         IF PGA_AGGTA = 0 THEN
-            IF USED_PGA > ( (MEM_TARGET - SGA_SIZE) * 95 / 100) THEN
-               FOR SESSION_LIST IN C1 LOOP
-                  DBMS_OUTPUT.PUT_LINE ('High PGA Usage - Kill Session ' || SESSION_LIST.SESS_ID || ' - SEND_MAIL');
-               END LOOP;
+    limit_type      VARCHAR2(20);
+    effective_limit NUMBER;
+    is_danger       BOOLEAN;
+BEGIN
+    -- Loop over the real inst_id values (RAC-safe, gaps allowed)
+    FOR i IN (SELECT inst_id FROM gv$instance ORDER BY inst_id) LOOP
+
+        -- Parameters of THIS instance (bytes -> MB)
+        SELECT ROUND(TO_NUMBER(value)/1024/1024, 0)
+          INTO pga_target_mb
+          FROM gv$parameter
+         WHERE name = 'pga_aggregate_target'
+           AND inst_id = i.inst_id;
+
+        SELECT ROUND(TO_NUMBER(value)/1024/1024, 0)
+          INTO mem_target_mb
+          FROM gv$parameter
+         WHERE name = 'memory_target'
+           AND inst_id = i.inst_id;
+
+        SELECT ROUND(TO_NUMBER(value)/1024/1024, 0)
+          INTO pga_limit_mb
+          FROM gv$parameter
+         WHERE name = 'pga_aggregate_limit'
+           AND inst_id = i.inst_id;
+
+        -- Current usage
+        SELECT ROUND(value/1024/1024, 0)
+          INTO pga_alloc_mb
+          FROM gv$pgastat
+         WHERE name = 'total PGA allocated'
+           AND inst_id = i.inst_id;
+
+        is_danger       := FALSE;
+        effective_limit := NULL;
+
+        IF pga_limit_mb > 0 THEN
+            limit_type      := 'HARD_LIMIT';
+            effective_limit := pga_limit_mb;
+            IF pga_alloc_mb >= pga_limit_mb * 0.90 THEN
+                is_danger := TRUE;
             END IF;
-         ELSIF (MEM_TARGET = 0 AND USED_PGA > (PGA_AGGTA * 95 / 100)) THEN
-            FOR SESSION_LIST IN C1 LOOP
-               DBMS_OUTPUT.PUT_LINE ('High PGA Usage - Kill Session ' || SESSION_LIST.SESS_ID || ' - SEND_MAIL');
+
+        ELSIF mem_target_mb > 0 THEN
+            limit_type := 'MEM_TARGET';
+
+            SELECT ROUND(SUM(bytes)/1024/1024, 0)
+              INTO sga_used_mb
+              FROM gv$sgastat
+             WHERE inst_id = i.inst_id
+               AND name <> 'free memory';
+
+            effective_limit := GREATEST(mem_target_mb - sga_used_mb, 0);
+            IF effective_limit > 0 AND pga_alloc_mb >= effective_limit * 0.95 THEN
+                is_danger := TRUE;
+            END IF;
+
+        ELSE
+            limit_type      := 'SOFT_TARGET';
+            effective_limit := pga_target_mb;
+            IF pga_target_mb > 0 AND pga_alloc_mb > pga_target_mb THEN
+                is_danger := TRUE;
+            END IF;
+        END IF;
+
+        -- Output + top PGA session of that instance
+        IF is_danger THEN
+            DBMS_OUTPUT.PUT_LINE(
+                'High PGA (' || limit_type || ') on Inst ' || i.inst_id ||
+                ' | Used: ' || pga_alloc_mb || 'MB / Limit: ' || effective_limit || 'MB - SEND_MAIL'
+            );
+
+            FOR r IN (
+                SELECT s.sid, s.serial#, NVL(s.username, '(background)') AS username,
+                       ROUND(p.pga_alloc_mem/1024/1024, 2) pga_mb
+                  FROM gv$process p
+                  JOIN gv$session s
+                    ON s.paddr   = p.addr
+                   AND s.inst_id = p.inst_id
+                 WHERE s.inst_id = i.inst_id
+                 ORDER BY p.pga_alloc_mem DESC
+                 FETCH FIRST 1 ROWS ONLY
+            ) LOOP
+                DBMS_OUTPUT.PUT_LINE(
+                    ' -> Top Session: ' || r.sid || ',' || r.serial# || ',@' || i.inst_id ||
+                    ' (' || r.username || ') using ' || r.pga_mb || ' MB'
+                );
             END LOOP;
-         END IF;
-      END;
-   END LOOP;
+        END IF;
+
+    END LOOP;
 END;
 /
 PROMPT </pre></div>
