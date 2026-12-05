@@ -28,7 +28,16 @@ This solution consists of two files:
 | `monitoring.sql` | SQL\*Plus Script | Runs all health checks and generates an HTML report |
 | `db_monitoring.sh` | Bash Script | Orchestrates SQL execution, parses results, and sends email alerts |
 
-The shell script is invoked by cron every **30 minutes**, passing the `ORACLE_SID` as an argument. If any check returns a warning or error, a styled HTML email is dispatched to the DBA team via SMTP using `curl`.
+The shell script is invoked by cron every **30 minutes**. It finds every running database instance on the host by itself (from the `ora_pmon_<SID>` processes) and works out each instance's `ORACLE_HOME`, so nothing has to be configured per database. An `ORACLE_SID` can still be passed as an argument to check only that instance. If any check returns a warning or error, a styled HTML email is dispatched to the DBA team via SMTP using `curl`.
+
+**How the `ORACLE_HOME` is found** (first match wins):
+
+1. The binary the instance's pmon process runs: `/proc/<pid>/exe` → `$ORACLE_HOME/bin/oracle`. This works when the instance runs as the same OS user as the script.
+2. `/etc/oratab`, by SID, then by the SID without its trailing RAC instance number (`ORCL1` → `ORCL`).
+
+If neither works, an alert email is sent for that instance instead of skipping it silently.
+
+> **Note:** In auto-discovery mode an instance that is **down** has no pmon process, so it is not checked and no alert is sent for it. Pass the SID explicitly (`db_monitoring.sh ORCL`) for databases that must alert when they are down.
 
 ---
 
@@ -79,9 +88,11 @@ Queries `gv$resource_limit` for `sessions` and `processes` to detect when the in
 ```
 cron (every 30 min)
     │
-    └─► db_monitoring.sh <ORACLE_SID>
+    └─► db_monitoring.sh [ORACLE_SID]
             │
-            ├─► sqlplus -s / as sysdba @monitoring.sql
+            ├─► Find running instances (ora_pmon_<SID>) and each ORACLE_HOME
+            │
+            ├─► For each instance: sqlplus -s / as sysdba @monitoring.sql
             │       └─► Generates HTML report → db_result_<SID>.html
             │
             └─► send_alert()
@@ -109,7 +120,7 @@ cron (every 30 min)
 ## Prerequisites
 
 - Oracle Database 19c+ (queries use `gv$` views — RAC compatible)
-- `sqlplus` available and in PATH via `ORACLE_HOME`
+- Each database's `ORACLE_HOME` discoverable from its pmon process or listed in `/etc/oratab` (see [Overview](#overview))
 - `curl` installed on the OS with access to the SMTP relay
 - OS user `oracle` with SYSDBA privilege (for `/ as sysdba` connection)
 - RHEL 7 / 8 / 9 (or compatible: OEL, CentOS Stream, Rocky Linux)
@@ -152,7 +163,6 @@ curl --url "smtp://mycompmailserver.mycompmail.com:25" \
 Edit the configuration section at the top of the script:
 
 ```bash
-ORACLE_HOME="/u01/app/oracle/product/19/dbhome_1"  # Path to your Oracle Home
 EMAIL_TO="dbateam@mycompmail.com"                   # Alert recipients
 EMAIL_FROM="oracle_alerts@mycompmail.com"           # Sender address
 SMTP_URL="smtp://mycompmailserver.mycompmail.com:25" # Your SMTP relay
@@ -163,7 +173,8 @@ SMTP_URL="smtp://mycompmailserver.mycompmail.com:25" # Your SMTP relay
 ```bash
 su - oracle
 cd /home/oracle/scripts/monitoringv2
-./db_monitoring.sh ORCL    # Replace ORCL with your actual SID
+./db_monitoring.sh         # All running instances on this host
+./db_monitoring.sh ORCL    # Only ORCL (replace with your actual SID)
 ```
 
 Check the log directory for the generated HTML file or confirm email delivery.
@@ -183,14 +194,16 @@ Add the following entry to run every 30 minutes:
 
 ```cron
 # Oracle DB Health Monitoring - every 30 minutes
-*/30 * * * * /home/oracle/scripts/monitoringv2/db_monitoring.sh ORCL >> /home/oracle/scripts/monitoringv2/log/cron_ORCL.log 2>&1
+*/30 * * * * /home/oracle/scripts/monitoringv2/db_monitoring.sh >> /home/oracle/scripts/monitoringv2/log/cron.log 2>&1
 ```
 
-> **Multiple Instances (RAC or multiple DBs):** Add one line per SID:
+One line covers every running instance on the host, including all databases and RAC instances, each with its own `ORACLE_HOME`.
+
+> **Alert when a database is down:** Auto-discovery only sees running instances. To get an alert when a specific database is down, give it its own line with the SID instead:
 > ```cron
 > */30 * * * * /home/oracle/scripts/monitoringv2/db_monitoring.sh ORCL1 >> /home/oracle/scripts/monitoringv2/log/cron_ORCL1.log 2>&1
-> */30 * * * * /home/oracle/scripts/monitoringv2/db_monitoring.sh ORCL2 >> /home/oracle/scripts/monitoringv2/log/cron_ORCL2.log 2>&1
 > ```
+> Don't combine both styles for the same instance, or it is checked twice.
 
 Verify the crontab is registered:
 
@@ -204,9 +217,9 @@ crontab -l
 
 | Variable | Default | Description |
 |---|---|---|
-| `ORACLE_SID` | `$1` (argument) | Target database SID |
+| `$1` (argument) | *(empty)* | Optional SID; empty = all running instances |
 | `ORACLE_BASE` | `/home/oracle/scripts/monitoringv2` | Script working directory |
-| `ORACLE_HOME` | `/u01/app/oracle/product/19/dbhome_1` | Oracle binaries path |
+| `ORATAB` | `/etc/oratab` | Fallback for finding an instance's `ORACLE_HOME` |
 | `LOG_DIR` | `${ORACLE_BASE}/log` | Directory for HTML output and archives |
 | `EMAIL_TO` | `dbateam@mycompmail.com` | Alert recipient(s) |
 | `EMAIL_FROM` | `oracle_alerts@mycompmail.com` | Sender address |
@@ -236,7 +249,7 @@ If none of these are found, the log file is silently deleted and **no email is s
 |---|---|
 | `db_result_<SID>.html` | Latest HTML report; deleted automatically if no issues |
 | `db_result_<SID>.html_<TIMESTAMP>` | Archived copy retained after each alert email sent |
-| `cron_<SID>.log` | Stdout/stderr from cron execution (if redirected) |
+| `cron.log` / `cron_<SID>.log` | Stdout/stderr from cron execution (if redirected) |
 
 ---
 
