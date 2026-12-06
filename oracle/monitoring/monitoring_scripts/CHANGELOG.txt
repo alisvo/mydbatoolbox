@@ -4,6 +4,22 @@ Newest first. The current release number is DEFINE mon_version in monitoring.sql
 on every change, bump it and add the change at the top of this file.
 Releases before 2.4.1 were not recorded in this repository.
 
+2.8.0  2026-12-06
+       + Host checks, without an argument only:
+           - Instance down: every /etc/oratab entry flagged :Y must have a
+             running instance, otherwise it mails. RAC (PRODDB1) and RAC One
+             Node (PRODDB_1) instance names count for the entry PRODDB,
+             unless that name is an oratab entry of its own. +ASM, -MGMTDB
+             and * entries are ignored. A separate crontab line per SID is no
+             longer needed to be told about a stopped database.
+           - Listener: mails when no tnslsnr process runs on the host.
+         Both replace oracle/dbstatcheck.sh, which is removed.
+       + ORACLE_HOME fallback from oratab also strips a RAC One Node suffix
+         (PRODDB_1 -> PRODDB), not only trailing digits.
+       + Tested on the 19c Data Guard lab with the listener stopped and with
+         the standby database shut down, and locally against 14 oratab / ps
+         scenarios.
+
 2.7.0  2026-12-06
        + New alert log check (X$DBGALERTEXT, last alert_window_min = 30 min,
          this instance's own log). Two sections:

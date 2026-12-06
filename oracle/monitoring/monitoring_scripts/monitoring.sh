@@ -101,7 +101,7 @@ find_oracle_home() {
     fi
 
     if [[ -r "$ORATAB" ]]; then
-        for name in "$sid" "$(echo "$sid" | sed 's/[0-9]*$//')"; do
+        for name in "$sid" "$(echo "$sid" | sed -E 's/_?[0-9]+$//')"; do
             [[ -z "$name" ]] && continue
             home=$(awk -F: -v n="$name" '$1 == n { print $2; exit }' "$ORATAB")
             if [[ -n "$home" && -x "${home}/bin/sqlplus" ]]; then
@@ -112,6 +112,46 @@ find_oracle_home() {
     fi
 
     return 1
+}
+
+list_oratab_entries() {
+    [[ -r "$ORATAB" ]] || return 0
+    awk -F: '{
+        name = $1; flag = $3
+        gsub(/^[ \t]+|[ \t]+$/, "", name); gsub(/^[ \t]+/, "", flag)
+        if (name != "" && name !~ /^[#*+-]/) print name, toupper(substr(flag, 1, 1))
+    }' "$ORATAB"
+}
+
+instance_is_running() {
+    awk -v n="$1" -v names="$ORATAB_NAMES" '
+        BEGIN { split(names, a, " "); for (i in a) known[a[i]] = 1 }
+        $1 == n { found = 1 }
+        !($1 in known) && $1 ~ ("^" n "_?[0-9]+$") { found = 1 }
+        END { exit !found }' <<< "$INSTANCES"
+}
+
+listener_is_running() {
+    ps -eo args= | awk '$1 ~ /(^|\/)tnslsnr$/ { found = 1 } END { exit !found }'
+}
+
+check_host() {
+    local name flag oracle_on_host=""
+
+    ORATAB_ENTRIES=$(list_oratab_entries)
+    ORATAB_NAMES=$(awk '{ print $1 }' <<< "$ORATAB_ENTRIES" | tr '\n' ' ')
+    [[ -n "$INSTANCES" ]] && oracle_on_host=yes
+
+    while read -r name flag; do
+        [[ "$flag" == "Y" ]] || continue
+        oracle_on_host=yes
+        instance_is_running "$name" && continue
+        report_problem "$name" "Instance is not running on ${HOST_SHORT}, but ${ORATAB} marks it to start automatically (:Y). Set it to :N there if it is down on purpose."
+    done <<< "$ORATAB_ENTRIES"
+
+    if [[ -n "$oracle_on_host" ]] && ! listener_is_running; then
+        report_problem "LISTENER" "No listener process (tnslsnr) is running on ${HOST_SHORT}."
+    fi
 }
 
 monitor_instance() {
@@ -187,8 +227,9 @@ if [[ -n "$TARGET_SID" ]]; then
     else
         INSTANCES="${TARGET_SID} ${PMON_PID}"
     fi
-elif [[ -z "$INSTANCES" ]]; then
-    echo "[INFO] No running database instance found on ${HOST_SHORT}."
+else
+    [[ -z "$INSTANCES" ]] && echo "[INFO] No running database instance found on ${HOST_SHORT}."
+    check_host
 fi
 
 if [[ -n "$INSTANCES" ]]; then
