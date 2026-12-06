@@ -1,4 +1,3 @@
-
 WITH daily AS (
     SELECT
         date_trunc('day', q.start_time)::date AS day,
@@ -29,15 +28,12 @@ SELECT
     executions,
     total_rows,
 
-    -- TOTAL süreler
     ROUND(total_query_time_ms / 1000 / 60, 2) AS total_query_time_minutes,
 
-    -- EXECUTION başına ortalamalar
     ROUND(total_query_time_ms / NULLIF(executions, 0), 2) AS avg_ms_per_execution,
 
     ROUND(total_rows::numeric / NULLIF(executions, 0), 2) AS avg_rows_per_execution,
 
-    -- ROW başına normalize süre
     ROUND(
         total_query_time_ms / NULLIF(total_rows, 0),
         4
@@ -48,7 +44,6 @@ SELECT
         2
     ) AS avg_ms_per_1000_rows,
 
-    -- Physical read: cache dışından okunan block'lar
     ROUND(
         shared_blks_read::numeric
         * current_setting('block_size')::numeric
@@ -64,7 +59,6 @@ SELECT
         2
     ) AS avg_physical_read_kb_per_execution,
 
-    -- Logical-ish buffer access: hit + read
     ROUND(
         (shared_blks_hit + shared_blks_read)::numeric
         * current_setting('block_size')::numeric
@@ -80,7 +74,6 @@ SELECT
         2
     ) AS avg_buffer_access_kb_per_execution,
 
-    -- Temp kullanımı
     ROUND(
         temp_blks_read::numeric
         * current_setting('block_size')::numeric
@@ -111,14 +104,12 @@ SELECT
         2
     ) AS avg_temp_written_kb_per_execution,
 
-    -- Cache hit oranı
     ROUND(
         100.0 * shared_blks_hit::numeric
         / NULLIF((shared_blks_hit + shared_blks_read)::numeric, 0),
         2
     ) AS shared_cache_hit_pct,
 
-    -- track_io_timing açıksa anlamlı
     ROUND(blk_read_time_ms / 1000, 2) AS total_blk_read_time_sec,
 
     ROUND(
