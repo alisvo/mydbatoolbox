@@ -2,7 +2,7 @@
 
 Azure SQL Database ve SQL Server üzerinde Query Store'un kurulumu, yapılandırılması, bakımı ve sorun giderilmesi.
 
-> Bu doküman SunExpress IT tarafından, SMARTOPS veritabanında yaşanan gerçek bir Query Store kesintisi sonrası hazırlanmıştır. Sonundaki **Vaka Notu** bölümü o olayı ve çıkarılan dersleri içerir.
+> Sonundaki **Vaka notu** bölümü, bir üretim veritabanında yaşanan gerçek bir Query Store kesintisini ve çıkarılan dersleri anlatır.
 
 ---
 
@@ -17,7 +17,7 @@ Azure SQL Database ve SQL Server üzerinde Query Store'un kurulumu, yapılandır
 - [READ_ONLY sorunu](#read_only-sorunu)
 - [Dikkat edilmesi gerekenler](#dikkat-edilmesi-gerekenler)
 - [Faydalı sorgular](#faydalı-sorgular)
-- [Vaka notu: SMARTOPS](#vaka-notu-smartops)
+- [Vaka notu: dolan Query Store](#vaka-notu-dolan-query-store)
 - [Kaynaklar](#kaynaklar)
 
 ---
@@ -502,9 +502,8 @@ SSMS'te sonuçtaki XML bağlantısına tıklayarak grafiksel planı açabilirsin
 
 ---
 
-## Vaka notu: SMARTOPS
+## Vaka notu: dolan Query Store
 
-**Tarih:** Eylül 2026
 **Ortam:** Azure SQL Database, 4 vCore
 
 ### Ne oldu
@@ -525,7 +524,7 @@ max_storage_size_mb: 100
 Veritabanındaki Entity Framework sorguları, ID listelerini parametre parametre gönderiyordu:
 
 ```sql
-WHERE [s].[LegId] IN (@legIds1, @legIds2, ..., @legIds300)
+WHERE [t].[ItemId] IN (@ids1, @ids2, ..., @ids300)
 ```
 
 Liste uzunluğu her çağrıda değiştiği için (`250`, `299`, `300`, `350`, `400`, `450`...) her varyant **ayrı bir sorgu metni** olarak kaydediliyordu. Binlerce farklı metin, varsayılan 100 MB'lık Query Store alanını doldurmuştu.
