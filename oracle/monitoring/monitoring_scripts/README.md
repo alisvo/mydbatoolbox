@@ -16,6 +16,7 @@ A lightweight Oracle Database health monitoring solution. It runs SQL checks eve
 - [Configuration Reference](#configuration-reference)
 - [Email Alert Logic](#email-alert-logic)
 - [Log Files](#log-files)
+- [Implementation Notes](#implementation-notes)
 - [Versioning](#versioning)
 
 ---
@@ -55,6 +56,7 @@ ASM (`asm_pmon_`), MGMTDB (`mdb_pmon_`) and APX instances are not database insta
 | 🧠 PGA usage | ≥ 90% of `pga_aggregate_limit`, or ≥ 95% of `memory_target` minus SGA (AMM), or above `pga_aggregate_target`; the top PGA session is reported | Instance |
 | ⚙️ Parameter limits | `sessions` or `processes` utilization above **90%** | Instance |
 | 📦 Archiver | Archiver `FAILED` or database status not `ACTIVE` | Instance |
+| 📜 Alert log | A critical message in the last 30 minutes, see [Alert log check](#alert-log-check) | Instance (each instance reads its own log) |
 | 🛡️ Data Guard | See below | Database · Data Guard configurations only |
 
 ### RAC: one mail per issue
@@ -69,6 +71,19 @@ Every report header shows which instance runs the database-wide checks. On a sin
 > Install the crontab line on **every** RAC node. If the reporting instance's node does not run the script, the database-wide checks are not run at all.
 
 Blocking sessions whose blocker is a scheduler job (`(J%)` program) are shown as `DONT_MAIL`: visible in the report, but they do not trigger an email on their own.
+
+### Alert log check
+
+The alert log of the last `alert_window_min` minutes (default 30, the cron interval) is read from `X$DBGALERTEXT`, so the check also works on a mounted standby. Matching uses every ORA code in a message, written with or without leading zeros (`ORA-01652` and `ORA-1652`). Rows are grouped by code and container, with a count, the first and last time and the newest message, so 500 identical messages become one row.
+
+| Class | Messages | Effect |
+|---|---|---|
+| Critical, every role | ORA-600 / 7445 / 700 (internal), 4031 / 4030 (memory), 1578 / 353 (corruption), 210 / 221 / 227 (control file), 27072 / 27041 / 27063 (I/O), 257 / 16038 / 19809 / 19804 (archiver stuck), 1652 / 1653 / 1654 / 1688 / 1691 (unable to extend), 20 / 18 (process / session limit), 445 / 27300-27302 (process start, OS); `terminating the instance due to (ORA) error` | Mails |
+| Critical, primary only | ORA-312 / 313 / 321 / 27037 (redo member, file status); messages Oracle flags as critical (`message_level` 1, e.g. "Checker run found N new persistent data failures") | Mails on a primary. Informational on a standby, where they are routine after startup and role changes |
+| Informational | ORA-60 (deadlock), ORA-1555 (snapshot too old), `Checkpoint not complete`, `cannot allocate new log`, instance start / shutdown, plain `terminating the instance` (shutdown abort, broker restart during a switchover) | Shown in a mail that another check raised, never a mail on its own |
+| Not shown | Everything else: TNS and ORA-3136 timeouts, Data Guard ORA-16xxx (covered by the Data Guard section), companion codes that only name a file (ORA-1110, ORA-202) | — |
+
+All lists are `DEFINE`s at the top of `monitoring.sql`. They were checked against three weeks of real alert log history in a Data Guard lab covering the build, an FSFO failover, a reinstate and several switchovers. The only real critical event in it was the FSFO isolation shutdown (ORA-16830).
 
 ### Data Guard checks
 
@@ -223,25 +238,32 @@ crontab -e
 | `ORATAB` | `/etc/oratab` | Fallback for finding an instance's `ORACLE_HOME` |
 | `SQLPLUS_TIMEOUT_SEC` | `600` | sqlplus is killed after this many seconds and a mail says so; `0` disables |
 | `LOG_RETENTION_DAYS` | `30` | Archived reports older than this are deleted; `0` keeps everything |
-| `MAX_MAIL_KB` | `512` | Mail body is cut beyond this size; `0` disables |
+| `MAX_MAIL_KB` | `512` | Last line of defence on mail size: the body is cut beyond this size and the mail says where the full report was kept. `monitoring.sql` already caps its unbounded sections, so this should not fire; an oversized mail could be rejected by the SMTP server. `0` disables |
 | `EMAIL_TO` / `EMAIL_FROM` / `SMTP_URL` | | Mail settings |
 
 ### `monitoring.sql` thresholds
 
-Set with `DEFINE` lines at the top of the script. Never put an inline comment on a `DEFINE` line: SQL\*Plus takes everything after `=` as the value.
+Set with `DEFINE` lines at the top of the script. Never put a comment on a `DEFINE` line: SQL\*Plus takes everything after `=` as the value.
 
 | Define | Default | Meaning |
 |---|---|---|
+| `mon_version` | current release | Release number, shown in every report and read by `monitoring.sh`. See [Versioning](#versioning) |
 | `dg_transport_lag_min` | `15` | Transport lag alert threshold (minutes) |
 | `dg_apply_lag_min` | `30` | Apply lag alert threshold (minutes) |
 | `dg_seq_gap` | `3` | Received-but-not-applied logs before alerting |
 | `dg_stat_stale_min` | `30` | `v$dataguard_stats` age before alerting (minutes) |
-| `dg_msg_window_min` | `120` | How far back Data Guard messages are shown (minutes) |
-| `dg_msg_severity` | `'Error','Fatal'` | Data Guard message severities shown |
-| `dg_msg_max_rows` | `20` | Maximum Data Guard messages printed |
+| `dg_msg_window_min` | `120` | How far back Data Guard messages are shown (minutes). They are informational and never mail on their own, so the window is not tied to the cron interval |
+| `dg_msg_severity` | `'Error','Fatal'` | Data Guard message severities shown. Adding `'Warning'` gives more context at no mail cost |
+| `dg_msg_max_rows` | `20` | Maximum Data Guard messages printed. During a transport storm the view can hold hundreds of entries; a note above the table says how many were left out |
 | `block_max_blockers` | `20` | Maximum blocking sessions printed |
 | `block_max_blocked` | `10` | Maximum blocked sessions printed per blocker |
-| `dg_daily_from` / `dg_daily_to` | `'0800'` / `'0829'` | Daily window for configuration findings (DB server time) |
+| `dg_daily_from` / `dg_daily_to` | `'0800'` / `'0829'` | Window (DB server time) in which configuration findings are reported: standby redo logs missing, force logging off. They stay true until a DBA fixes them, so without this window they would mail 48 times a day. 30 minutes wide = exactly one cron run |
+| `alert_window_min` | `30` | How far back the alert log is read; keep it equal to the cron interval |
+| `alert_max_rows` | `20` | Maximum grouped rows per alert log section |
+| `alert_crit_codes` | see [Alert log check](#alert-log-check) | ORA codes that mail on every role (numbers without leading zeros, separated by `\|`) |
+| `alert_crit_codes_primary` | `312\|313\|321\|27037` | ORA codes that mail on a primary only |
+| `alert_crit_text` | `terminating the instance due to (ORA )?error` | Regular expression on the message text that mails |
+| `alert_info_codes` / `alert_info_text` | `60\|1555` / see above | Informational codes and text |
 | `backup_on_role` | `PRIMARY` | Role on which RMAN backups are taken; "no recent backup" is checked only there. Set to `PHYSICAL STANDBY` when backups run on the standby, because their records exist only in the standby's controlfile |
 
 ---
@@ -275,6 +297,48 @@ The subject is `[Warning] DB Health Alert: <SID> @ <host>`.
 
 ---
 
+## Implementation Notes
+
+The scripts carry no comments. This section records the rules they rely on, so a change does not quietly break them.
+
+### Writing `monitoring.sql`
+
+- **`DEFINE` lines:** never put a comment on a `DEFINE` line. SQL\*Plus takes everything after `=` as the value, so the comment would end up inside the queries.
+- **Ampersand:** never write `&` in a `PROMPT` line or in SQL text. SQL\*Plus treats it as a substitution variable and stops to ask for a value, which hangs under cron. In SQL use `CHR(38)`; this is how the alert log section HTML-escapes message text.
+- **Substitution values:** every `COLUMN ... NEW_VALUE` variable must always get a value. An empty one also makes SQL\*Plus stop and ask.
+- **What triggers a mail:** `monitoring.sh` mails when the report contains `SEND_MAIL`, or a line starting with `ERROR` or `SP2-`. In SQL\*Plus HTML output every table cell value sits on a line of its own. A cell value that starts with `ERROR` would therefore mail even from an informational section. This is why alert log messages are wrapped in `<code>`. Never start a `PROMPT` line with `ERROR`.
+- **Mounted databases:** the same script must run on a mounted standby, where only fixed tables and `V$`/`GV$`/`X$` views can be read. Three things were confirmed in the lab:
+  - Dictionary views (`DBA_*`, `CDB_*`) are only queried through dynamic SQL, after checking that the database is open. A static reference fails at parse time with ORA-01219.
+  - `WITH` clauses are not used. On a mounted database any `WITH` query raises ORA-01219, even a trivial one. Use inline views.
+  - The alert log is read from `X$DBGALERTEXT`, not `V$DIAG_ALERT_EXT`. In 19c the latter is a dictionary view and fails the same way.
+
+### Oracle behaviour the checks rely on
+
+| Area | Behaviour | Handling |
+|---|---|---|
+| RAC | The script runs on every node | Database-wide checks only on the reporting instance (`report_inst`, `is_report_inst`); instance checks filter on `SYS_CONTEXT('USERENV','INSTANCE')` |
+| Data Guard on RAC | MRP and RFS can run on different instances; each primary instance ships its own redo thread | `GV$MANAGED_STANDBY`, `GV$ARCHIVE_DEST(_STATUS)` |
+| CDB | Object ids are unique only within a container | Blocking object looked up in `CDB_OBJECTS` with the session's `con_id` |
+| Active Data Guard | `*_TABLESPACE_USAGE_METRICS` is empty on the standby | Tablespace check skipped on a physical standby |
+| Mounted database | `GV$PGASTAT` reads 0 | PGA uses the larger of `GV$PGASTAT` and the `GV$PROCESS` total |
+| `GV$RESOURCE_LIMIT` | `LIMIT_VALUE` is text and reads `' UNLIMITED'` for most resources; Oracle may divide before filtering (ORA-01722 on a mounted standby) | `TO_NUMBER(... DEFAULT NULL ON CONVERSION ERROR)` |
+| RMAN | Job types are `DB FULL` / `DB INCR`, not `DATABASE FULL`; backup records live only in the controlfile of the database that took them | `object_type IN ('DB FULL','DB INCR')`; `backup_on_role` |
+| `V$RMAN_STATUS` | A long job that fails has an old start time | Failed jobs matched on end time |
+| `V$DATAGUARD_STATS` | `TIME_COMPUTED` is text in a fixed `MM/DD/YYYY HH24:MI:SS` format; `VALUE` is an interval string | Explicit format mask with `VALIDATE_CONVERSION`; regex check before `TO_DSINTERVAL` |
+| `V$ARCHIVE_DEST_STATUS` | Has no `TARGET` column | Standby destinations selected by `dest_id` from `V$ARCHIVE_DEST` |
+| `V$DATAGUARD_STATUS` | An event log: transport errors usually heal by themselves | Informational only, no `mail_check` column |
+| Missing backups | An aggregate over no rows returns NULL | `NVL(last_backup, DATE '1900-01-01')` and the role test in the outer query, so "never backed up" alerts instead of staying silent |
+
+### `monitoring.sh`
+
+- `sqlplus` reads stdin from `/dev/null`. Otherwise it could consume the instance list that feeds the loop.
+- `sqlplus` runs with the lock file descriptor closed (`9>&-`). A leftover server process must not keep holding the lock and silently block later runs.
+- When `sqlplus` fails before printing the report (logon denied, killed by the timeout), there is no `<html>` line. The raw output is then wrapped in HTML, otherwise `send_alert`, which keeps only what follows `<html>`, would send an empty mail.
+- The mail payload file name includes the SID. Several instances can alert in the same second and must not overwrite each other's payload.
+- `HOST_SHORT` is resolved after `PATH` is set, because cron starts with a minimal `PATH`.
+
+---
+
 ## Versioning
 
-The release version is defined once, in `monitoring.sql` (`DEFINE mon_version`). `monitoring.sh` reads it from there and every report shows it. On every change: bump the version, describe the change in the header block of `monitoring.sql`, and move the previous block to the top of `CHANGELOG.txt`.
+The release number is defined once, in `monitoring.sql` (`DEFINE mon_version`). `monitoring.sh` reads it from there and every report shows it. On every change, bump the version and describe the change at the top of `CHANGELOG.txt`.

@@ -1,8 +1,79 @@
 monitoring.sh + monitoring.sql - release history
 ================================================
-Newest first. The current release is described in the header of
-monitoring.sql; when it is bumped, its block moves to the top of this file.
+Newest first. The current release number is DEFINE mon_version in monitoring.sql;
+on every change, bump it and add the change at the top of this file.
 Releases before 2.4.1 were not recorded in this repository.
+
+2.7.0  2026-12-06
+       + New alert log check (X$DBGALERTEXT, last alert_window_min = 30 min,
+         this instance's own log). Two sections:
+           - Critical (mails): internal errors (ORA-600/7445/700), memory
+             (4031/4030), corruption (1578, 353), control file (210/221/
+             227), I/O (27072/27041/27063), archiver stuck (257, 16038,
+             19809/19804), unable to extend (1652/1653/1654/1688/1691),
+             process/session limits (20/18), process start / OS errors
+             (445, 27300-27302), and an instance termination WITH an error.
+             Redo member / file status errors (312/313/321/27037) and
+             messages Oracle flags as critical (message_level 1) mail on the
+             PRIMARY only - on a standby they are routine after startup and
+             role changes, so there they are informational.
+           - Informational (rides along in a mail another check raised):
+             deadlocks (60), snapshot too old (1555), "Checkpoint not
+             complete", "cannot allocate new log", instance start/shutdown,
+             shutdown abort and broker restarts.
+         Every other message (TNS / ORA-3136 timeouts, Data Guard ORA-16xxx)
+         is not shown. Rows are grouped by code and container with a count,
+         first/last time and the newest message. All lists are DEFINEs.
+       + Tested on the 19c CDB Data Guard lab: test messages written with
+         DBMS_SYSTEM.KSDWRT, a real ORA-1652 in a PDB, a mounted standby,
+         and the lists replayed against three weeks of real alert log
+         history (build, FSFO failover, reinstate, switchovers): the only
+         real critical event in it is the FSFO isolation crash (ORA-16830).
+       + monitoring.sh and monitoring.sql no longer carry comments. Variables,
+         thresholds and the rules the code relies on are documented in
+         README.md (Configuration Reference, Implementation Notes); release
+         notes live only in this file.
+
+2.6.0  2026-12-05
+       + RAC: one mail per issue instead of one per node. Database-wide
+         checks (tablespace, ASM, FRA, backups, blocking sessions, Data
+         Guard) run on one reporting instance only: the redo apply (MRP)
+         instance on a standby, otherwise the lowest inst_id that is up.
+         PGA and parameter limits now report the local instance only; every
+         instance runs its own copy. Single instance: no change.
+       + RAC Data Guard: MRP / RFS are looked up in GV$MANAGED_STANDBY and
+         primary destinations in GV$ARCHIVE_DEST(_STATUS), so a process or
+         destination on another node is no longer missed or falsely
+         reported as missing.
+       + Tablespace check reads CDB_TABLESPACE_USAGE_METRICS: every open PDB
+         is covered (DBA_DATA_FILES in the root only saw the root), UNDO and
+         TEMP are excluded by type instead of by name, and usage can no
+         longer exceed 100% when maxbytes < bytes. Works on non-CDB too.
+       + Backup: "no DB backup" counted 'DATABASE FULL', which does not
+         exist (the value is 'DB FULL'), and CONTROLFILE, which could hide a
+         missing database backup. Now 'DB FULL' and 'DB INCR'.
+       + Backup: failed jobs are matched on END time, so a long job that
+         started more than an hour ago and failed just now is reported.
+       + monitoring.sh: sqlplus runs under timeout (SQLPLUS_TIMEOUT_SEC) and
+         mails when it is killed; flock stops overlapping runs; a sqlplus
+         failure before the report starts no longer sends an empty mail.
+       + New DEFINE backup_on_role (default PRIMARY): the role on which
+         "no recent backup" is checked. Set it to PHYSICAL STANDBY when
+         backups are taken on the standby - their records exist only in the
+         standby controlfile, so the primary alerted forever.
+       + Tested on a 19c CDB Data Guard lab (primary, Active Data Guard
+         standby, mounted standby). Fixed there:
+           - Blocking: the locked object was looked up in the root's
+             DBA_OBJECTS, so a PDB table was reported as an unrelated SYS
+             view. Now CDB_OBJECTS with the session's con_id, plus the PDB.
+           - Parameter limits: ORA-01722 on a MOUNTED standby on every run
+             (also in 2.4.1) - ' UNLIMITED' limits of other resources were
+             divided before the resource_name filter. Conversion made safe.
+           - PGA: GV$PGASTAT reads 0 on a MOUNTED database, so the check was
+             blind there. The live GV$PROCESS total is used as well.
+           - Tablespace: skipped on a physical standby with a note. The
+             usage metrics view is empty on Active Data Guard, and the
+             datafiles are the primary's anyway.
 
 2.5.0  2026-12-05
        + monitoring.sh: no ORACLE_SID / ORACLE_HOME to configure any more.
