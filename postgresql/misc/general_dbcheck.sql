@@ -1,136 +1,181 @@
-WITH db_size AS (
-    -- 1. Get total database size
-    SELECT 
-        '1. Database Overview'::text AS category,
-        'Total Database Size (' || current_database() || ')'::text AS metric,
-        pg_size_pretty(pg_database_size(current_database()))::text AS value,
-        1 AS cat_order,
-        1 AS sub_order
+WITH
+overview AS (
+    SELECT '1. Overview'::text AS category, m.metric, m.value, 1 AS cat_order, m.sub_order::bigint AS sub_order
+      FROM (VALUES
+            (1, 'Database size (' || current_database() || ')', pg_size_pretty(pg_database_size(current_database()))),
+            (2, 'Server version', current_setting('server_version')),
+            (3, 'Role', CASE WHEN pg_is_in_recovery() THEN 'standby (in recovery)' ELSE 'primary' END),
+            (4, 'Up since', to_char(pg_postmaster_start_time(), 'YYYY-MM-DD HH24:MI:SS')
+                            || ' (' || date_trunc('second', now() - pg_postmaster_start_time()) || ')')
+           ) AS m(sub_order, metric, value)
 ),
 connections AS (
-    -- 2. Get connection counts grouped by state
-    SELECT 
-        '2. Connections'::text AS category,
-        COALESCE(state, 'backend process') AS metric,
-        count(*)::text AS value,
-        2 AS cat_order,
-        row_number() OVER (ORDER BY count(*) DESC) AS sub_order
-    FROM pg_stat_activity
-    WHERE datname = current_database()
-    GROUP BY state
+    SELECT '2. Connections'::text AS category, c.metric, c.value, 2 AS cat_order, c.sub_order
+      FROM (SELECT 'In use / max_connections (all databases)' AS metric,
+                   count(*) || ' / ' || current_setting('max_connections')
+                   || ' (' || round(100.0 * count(*) / current_setting('max_connections')::int) || '%)' AS value,
+                   1::bigint AS sub_order
+              FROM pg_stat_activity
+             WHERE backend_type = 'client backend'
+            UNION ALL
+            SELECT 'This database: ' || COALESCE(state, 'unknown'),
+                   count(*)::text,
+                   1 + row_number() OVER (ORDER BY count(*) DESC)
+              FROM pg_stat_activity
+             WHERE backend_type = 'client backend'
+               AND datname = current_database()
+             GROUP BY state) c
 ),
-top_objects AS (
-    -- 3. Get the top 5 largest objects (Tables, Indexes, TOAST, Mat Views)
-    SELECT 
-        '3. Top Largest Objects'::text AS category,
-        (n.nspname || '.' || c.relname || ' [' || 
-            CASE c.relkind WHEN 'r' THEN 'Table' WHEN 'i' THEN 'Index' WHEN 't' THEN 'TOAST' WHEN 'm' THEN 'Mat View' WHEN 'p' THEN 'Partition' ELSE 'Other' END || ']')::text AS metric,
-        pg_size_pretty(pg_relation_size(c.oid))::text AS value,
-        3 AS cat_order,
-        row_number() OVER (ORDER BY pg_relation_size(c.oid) DESC) AS sub_order
-    FROM pg_class c
-    JOIN pg_namespace n ON n.oid = c.relnamespace
-    WHERE c.relkind IN ('r', 'i', 't', 'm', 'p') AND n.nspname NOT IN ('information_schema', 'pg_catalog')
+top_tables AS (
+    SELECT '3. Largest tables (incl. indexes and TOAST)'::text AS category,
+           n.nspname || '.' || c.relname
+           || CASE c.relkind WHEN 'p' THEN ' [partitioned]' WHEN 'm' THEN ' [materialized view]' ELSE '' END AS metric,
+           pg_size_pretty(s.bytes) AS value,
+           3 AS cat_order,
+           row_number() OVER (ORDER BY s.bytes DESC) AS sub_order
+      FROM pg_class c
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+     CROSS JOIN LATERAL (
+            SELECT CASE WHEN c.relkind = 'p'
+                        THEN (SELECT COALESCE(sum(pg_total_relation_size(t.relid)), 0)
+                                FROM pg_partition_tree(c.oid) t
+                               WHERE t.isleaf)
+                        ELSE pg_total_relation_size(c.oid)
+                   END AS bytes) s
+     WHERE c.relkind IN ('r', 'm', 'p')
+       AND NOT c.relispartition
+       AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+       AND n.nspname !~ '^pg_(toast|temp)'
 ),
 cache_hit AS (
-    -- 4. Cache hit ratio
-    SELECT 
-        '4. Performance Metrics'::text AS category,
-        'Overall Cache Hit Ratio'::text AS metric,
-        COALESCE(round(sum(blks_hit)*100.0 / NULLIF(sum(blks_hit+blks_read), 0), 2)::text || '%', 'N/A') AS value,
-        4 AS cat_order,
-        1 AS sub_order
-    FROM pg_stat_database 
-    WHERE datname = current_database()
+    SELECT '4. Cache'::text AS category,
+           'Cache hit ratio' || COALESCE(' (since stats reset ' || to_char(stats_reset, 'YYYY-MM-DD HH24:MI') || ')', '') AS metric,
+           COALESCE(round(100.0 * blks_hit / NULLIF(blks_hit + blks_read, 0), 2) || '%', 'N/A') AS value,
+           4 AS cat_order,
+           1::bigint AS sub_order
+      FROM pg_stat_database
+     WHERE datname = current_database()
 ),
-long_queries_raw AS (
-    -- 5a. Identify queries running longer than 5 minutes
-    SELECT 
-        substring(query FROM 1 FOR 50) || '...' AS metric,
-        date_trunc('second', now() - query_start)::text AS value
-    FROM pg_stat_activity
-    WHERE state IN ('active', 'idle in transaction')
-      AND now() - query_start > interval '5 minutes'
-      AND datname = current_database()
-      AND pid <> pg_backend_pid()
+long_raw AS (
+    SELECT pid, datname, usename, state,
+           CASE WHEN state = 'active' THEN now() - query_start ELSE now() - xact_start END AS duration,
+           left(regexp_replace(query, '\s+', ' ', 'g'), 60) AS query
+      FROM pg_stat_activity
+     WHERE backend_type = 'client backend'
+       AND pid <> pg_backend_pid()
+       AND (   (state = 'active' AND now() - query_start > interval '5 minutes')
+            OR (state LIKE 'idle in transaction%' AND now() - xact_start > interval '5 minutes'))
 ),
-long_queries AS (
-    -- 5b. Format long queries or return "None"
-    SELECT 
-        '5. Long Running Queries (>5m)'::text AS category,
-        COALESCE(metric, 'No long-running queries') AS metric,
-        COALESCE(value, 'N/A') AS value,
-        5 AS cat_order,
-        row_number() OVER () AS sub_order
-    FROM (
-        SELECT metric, value FROM long_queries_raw
-        UNION ALL
-        SELECT NULL, NULL WHERE NOT EXISTS (SELECT 1 FROM long_queries_raw)
-    ) x
+long_running AS (
+    SELECT '5. Long running (query > 5 min, open transaction > 5 min)'::text AS category,
+           x.metric, x.value, 5 AS cat_order, x.sub_order
+      FROM (SELECT 'pid ' || pid || ' ' || COALESCE(usename, '?') || '@' || COALESCE(datname, '?')
+                   || ' [' || state || '] ' || COALESCE(query, ''),
+                   date_trunc('second', duration)::text,
+                   row_number() OVER (ORDER BY duration DESC)
+              FROM long_raw
+            UNION ALL
+            SELECT 'None', '-', 1
+             WHERE NOT EXISTS (SELECT 1 FROM long_raw)) x(metric, value, sub_order)
+     WHERE x.sub_order <= 5
 ),
-dead_tuples_raw AS (
-    -- 6a. Get tables with the highest dead tuple counts (Bloat)
-    SELECT relname::text AS metric, n_dead_tup::text || ' dead rows' AS value
-    FROM pg_stat_user_tables 
-    WHERE n_dead_tup > 0
-    ORDER BY n_dead_tup DESC LIMIT 5
+blocked_raw AS (
+    SELECT pid, datname, usename,
+           pg_blocking_pids(pid) AS blockers,
+           now() - query_start AS waited,
+           left(regexp_replace(query, '\s+', ' ', 'g'), 60) AS query
+      FROM pg_stat_activity
+     WHERE cardinality(pg_blocking_pids(pid)) > 0
+),
+blocked AS (
+    SELECT '6. Blocked sessions'::text AS category, x.metric, x.value, 6 AS cat_order, x.sub_order
+      FROM (SELECT 'pid ' || pid || ' ' || COALESCE(usename, '?') || '@' || COALESCE(datname, '?')
+                   || ' blocked by pid ' || array_to_string(blockers, ',') || ': ' || COALESCE(query, ''),
+                   date_trunc('second', waited)::text,
+                   row_number() OVER (ORDER BY waited DESC)
+              FROM blocked_raw
+            UNION ALL
+            SELECT 'None', '-', 1
+             WHERE NOT EXISTS (SELECT 1 FROM blocked_raw)) x(metric, value, sub_order)
+     WHERE x.sub_order <= 5
+),
+dead_raw AS (
+    SELECT schemaname || '.' || relname AS tbl,
+           n_dead_tup,
+           round(100.0 * n_dead_tup / NULLIF(n_live_tup + n_dead_tup, 0), 1) AS dead_pct,
+           GREATEST(last_autovacuum, last_vacuum) AS last_vac
+      FROM pg_stat_user_tables
+     WHERE n_dead_tup > 0
 ),
 dead_tuples AS (
-    -- 6b. Format dead tuples or return "None"
-    SELECT 
-        '6. Bloat/Dead Tuples (Top 5)'::text AS category,
-        COALESCE(metric, 'No dead tuples found') AS metric,
-        COALESCE(value, 'N/A') AS value,
-        6 AS cat_order,
-        row_number() OVER () AS sub_order
-    FROM (
-        SELECT metric, value FROM dead_tuples_raw
-        UNION ALL
-        SELECT NULL, NULL WHERE NOT EXISTS (SELECT 1 FROM dead_tuples_raw)
-    ) x
+    SELECT '7. Dead tuples (top 5)'::text AS category, x.metric, x.value, 7 AS cat_order, x.sub_order
+      FROM (SELECT tbl,
+                   n_dead_tup || ' dead (' || dead_pct || '%), last vacuum '
+                   || COALESCE(to_char(last_vac, 'YYYY-MM-DD HH24:MI'), 'never'),
+                   row_number() OVER (ORDER BY n_dead_tup DESC)
+              FROM dead_raw
+            UNION ALL
+            SELECT 'None', '-', 1
+             WHERE NOT EXISTS (SELECT 1 FROM dead_raw)) x(metric, value, sub_order)
+     WHERE x.sub_order <= 5
 ),
-tx_wraparound AS (
-    -- 7. Check database age (Transaction ID Wraparound risk)
-    SELECT 
-        '7. TX Wraparound Risk'::text AS category,
-        'Database Age (datfrozenxid)'::text AS metric,
-        age(datfrozenxid)::text || ' txns' AS value,
-        7 AS cat_order,
-        1 AS sub_order
-    FROM pg_database
-    WHERE datname = current_database()
+wraparound AS (
+    SELECT '8. Wraparound (top 3 databases)'::text AS category, x.metric, x.value, 8 AS cat_order, x.sub_order
+      FROM (SELECT datname,
+                   'xid age ' || age(datfrozenxid) || ' (' || round(100.0 * age(datfrozenxid) / 2147483648, 1) || '% of limit), '
+                   || 'multixact age ' || mxid_age(datminmxid) || ' (' || round(100.0 * mxid_age(datminmxid) / 2147483648, 1) || '%)',
+                   row_number() OVER (ORDER BY GREATEST(age(datfrozenxid), mxid_age(datminmxid)) DESC)
+              FROM pg_database) x(metric, value, sub_order)
+     WHERE x.sub_order <= 3
 ),
-rep_stat_raw AS (
-    -- 8a. Raw replication data
-    SELECT 
-        client_addr::text || ' (' || state || ')' AS metric,
-        'Lag: ' || pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn)) AS value
-    FROM pg_stat_replication
+repl_raw AS (
+    SELECT COALESCE(NULLIF(application_name, ''), 'replica') || ' ' || COALESCE(host(client_addr), 'local socket')
+           || ' (' || state || COALESCE(', ' || sync_state, '') || ')' AS metric,
+           'replay lag ' || COALESCE(pg_size_pretty(pg_wal_lsn_diff(
+                   CASE WHEN pg_is_in_recovery() THEN pg_last_wal_receive_lsn() ELSE pg_current_wal_lsn() END,
+                   replay_lsn)), '?')
+           || COALESCE(', ' || date_trunc('second', replay_lag), '') AS value
+      FROM pg_stat_replication
 ),
-replication_status AS (
-    -- 8b. Format replication data or return "No replicas"
-    SELECT 
-        '8. Replication Status'::text AS category,
-        COALESCE(metric, 'No active read replicas detected') AS metric,
-        COALESCE(value, 'N/A') AS value,
-        8 AS cat_order,
-        row_number() OVER () AS sub_order
-    FROM (
-        SELECT metric, value FROM rep_stat_raw
-        UNION ALL
-        SELECT NULL, NULL WHERE NOT EXISTS (SELECT 1 FROM rep_stat_raw)
-    ) x
+replication AS (
+    SELECT '9. Replication'::text AS category, x.metric, x.value, 9 AS cat_order, x.sub_order
+      FROM (SELECT 'This server is a standby, last replayed transaction',
+                   COALESCE(date_trunc('second', now() - pg_last_xact_replay_timestamp())::text || ' ago', 'none yet'),
+                   0::bigint
+             WHERE pg_is_in_recovery()
+            UNION ALL
+            SELECT metric, value, row_number() OVER (ORDER BY metric)
+              FROM repl_raw
+            UNION ALL
+            SELECT 'No streaming replicas connected', '-', 1
+             WHERE NOT EXISTS (SELECT 1 FROM repl_raw)) x(metric, value, sub_order)
+),
+slots_raw AS (
+    SELECT slot_name, slot_type, active, wal_status,
+           pg_wal_lsn_diff(CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn() ELSE pg_current_wal_lsn() END,
+                           restart_lsn) AS retained
+      FROM pg_replication_slots
+),
+slots AS (
+    SELECT '10. Replication slots'::text AS category, x.metric, x.value, 10 AS cat_order, x.sub_order
+      FROM (SELECT slot_name || ' [' || slot_type || ', ' || CASE WHEN active THEN 'active' ELSE 'INACTIVE' END || ']',
+                   'retains ' || COALESCE(pg_size_pretty(retained), '?') || ' of WAL'
+                   || COALESCE(', wal_status ' || wal_status, ''),
+                   row_number() OVER (ORDER BY active, retained DESC NULLS LAST)
+              FROM slots_raw
+            UNION ALL
+            SELECT 'No replication slots', '-', 1
+             WHERE NOT EXISTS (SELECT 1 FROM slots_raw)) x(metric, value, sub_order)
 )
--- Combine everything and sort
-SELECT category, metric, value 
-FROM (
-    SELECT * FROM db_size UNION ALL
-    SELECT * FROM connections UNION ALL
-    SELECT * FROM top_objects WHERE sub_order <= 5 UNION ALL
-    SELECT * FROM cache_hit UNION ALL
-    SELECT * FROM long_queries WHERE sub_order <= 5 UNION ALL
-    SELECT * FROM dead_tuples UNION ALL
-    SELECT * FROM tx_wraparound UNION ALL
-    SELECT * FROM replication_status
-) combined_results
-ORDER BY cat_order, sub_order;
+SELECT category, metric, value
+  FROM (SELECT * FROM overview
+        UNION ALL SELECT * FROM connections
+        UNION ALL SELECT * FROM top_tables WHERE sub_order <= 5
+        UNION ALL SELECT * FROM cache_hit
+        UNION ALL SELECT * FROM long_running
+        UNION ALL SELECT * FROM blocked
+        UNION ALL SELECT * FROM dead_tuples
+        UNION ALL SELECT * FROM wraparound
+        UNION ALL SELECT * FROM replication
+        UNION ALL SELECT * FROM slots) combined
+ ORDER BY cat_order, sub_order;

@@ -1,107 +1,166 @@
 WITH RECURSIVE target AS (
-  -- SADECE BURAYI DEĞİŞTİR: Analiz etmek istediğin rolün adı
   SELECT 'test_user'::text AS target_role
 ),
 role_tree AS (
-  -- 1. Hedef rol ve kalıtım yoluyla sahip olduğu tüm roller
   SELECT oid AS roleid, rolname FROM pg_roles WHERE rolname = (SELECT target_role FROM target)
-  UNION ALL
-  SELECT m.roleid, pr.rolname FROM pg_auth_members m JOIN pg_roles pr ON pr.oid = m.roleid JOIN role_tree rt ON rt.roleid = m.member
+  UNION
+  SELECT m.roleid, pr.rolname
+    FROM pg_auth_members m
+    JOIN pg_roles pr ON pr.oid = m.roleid
+    JOIN role_tree rt ON rt.roleid = m.member
 ),
 all_target_roles AS (
-  -- 2. Hedef rol ağacı ve PUBLIC grubu
-  SELECT roleid, rolname FROM role_tree
+  SELECT roleid, rolname,
+         CASE WHEN rolname = (SELECT target_role FROM target) THEN rolname::text
+              WHEN pg_has_role((SELECT target_role FROM target)::name, roleid, 'USAGE') THEN rolname::text
+              ELSE rolname || ' (only after SET ROLE)'
+         END AS via
+    FROM role_tree
   UNION ALL
-  SELECT 0::oid, 'PUBLIC'::name
+  SELECT 0::oid, 'PUBLIC'::name, 'PUBLIC'
 ),
 relkind_mapping(relkind, type) AS (
-  VALUES ('r', 'table'), ('v', 'view'), ('m', 'materialized view'), ('p', 'partitioned table'), ('S', 'sequence')
+  VALUES ('r', 'table'), ('v', 'view'), ('m', 'materialized view'), ('p', 'partitioned table'),
+         ('f', 'foreign table'), ('S', 'sequence')
 ),
 prokind_mapping(prokind, type) AS (
   VALUES ('f', 'function'), ('p', 'procedure')
+),
+predefined_mapping(rolname, note) AS (
+  VALUES ('pg_read_all_data',          'SELECT on all tables, views and sequences, USAGE on all schemas (implicit, not listed per object)'),
+         ('pg_write_all_data',         'INSERT, UPDATE, DELETE on all tables, USAGE on all schemas (implicit, not listed per object)'),
+         ('pg_read_all_stats',         'Reads all pg_stat_* views, including other sessions'' query text'),
+         ('pg_monitor',                'pg_read_all_settings + pg_read_all_stats + pg_stat_scan_tables'),
+         ('pg_signal_backend',         'Can cancel and terminate other non-superuser sessions'),
+         ('pg_read_server_files',      'Reads any file on the database server (COPY FROM file)'),
+         ('pg_write_server_files',     'Writes any file on the database server (COPY TO file)'),
+         ('pg_execute_server_program', 'Runs programs on the database server as the OS user of PostgreSQL (COPY ... PROGRAM)')
 )
-
--- =========================================================================
--- A. CLUSTER & ROL YETKİLERİ
--- =========================================================================
-SELECT 
-  'Cluster' AS level, 'instance_privilege' AS object_type, NULL AS object_name, 
-  unnest(
-    CASE WHEN r.rolcanlogin THEN ARRAY['LOGIN'] ELSE ARRAY[]::text[] END
-    || CASE WHEN r.rolsuper THEN ARRAY['SUPERUSER'] ELSE ARRAY[]::text[] END
-    || CASE WHEN r.rolcreaterole THEN ARRAY['CREATE ROLE'] ELSE ARRAY[]::text[] END
-    || CASE WHEN r.rolcreatedb THEN ARRAY['CREATE DATABASE'] ELSE ARRAY[]::text[] END
-  ) AS privilege_type,
-  r.rolname AS via_role
-FROM pg_roles r WHERE r.oid IN (SELECT roleid FROM role_tree)
-
-UNION ALL
-
-SELECT 'Cluster' AS level, 'role_membership' AS object_type, pr.rolname AS object_name, 'MEMBER' AS privilege_type, rt.rolname AS via_role
-FROM pg_auth_members m JOIN pg_roles pr ON pr.oid = m.roleid JOIN role_tree rt ON rt.roleid = m.member
+SELECT 'Cluster' AS level, 'role_attribute' AS object_type, NULL AS object_name,
+       unnest(
+            CASE WHEN r.rolcanlogin AND is_target    THEN ARRAY['LOGIN']       ELSE ARRAY[]::text[] END
+         || CASE WHEN r.rolsuper                     THEN ARRAY['SUPERUSER']   ELSE ARRAY[]::text[] END
+         || CASE WHEN r.rolcreaterole                THEN ARRAY['CREATEROLE']  ELSE ARRAY[]::text[] END
+         || CASE WHEN r.rolcreatedb                  THEN ARRAY['CREATEDB']    ELSE ARRAY[]::text[] END
+         || CASE WHEN r.rolreplication               THEN ARRAY['REPLICATION'] ELSE ARRAY[]::text[] END
+         || CASE WHEN r.rolbypassrls                 THEN ARRAY['BYPASSRLS']   ELSE ARRAY[]::text[] END
+         || CASE WHEN NOT r.rolinherit AND is_target THEN ARRAY['NOINHERIT']   ELSE ARRAY[]::text[] END
+       ) AS privilege_type,
+       CASE WHEN is_target THEN r.rolname::text
+            ELSE r.rolname || ' (attributes are never inherited: only after SET ROLE)'
+       END AS via_role
+  FROM pg_roles r
+ CROSS JOIN LATERAL (SELECT r.rolname = (SELECT target_role FROM target) AS is_target) x
+ WHERE r.oid IN (SELECT roleid FROM role_tree)
 
 UNION ALL
 
--- =========================================================================
--- B. VERİTABANI YETKİLERİ (Bağlantı, Oluşturma)
--- =========================================================================
-SELECT 'Database' AS level, 'database' AS object_type, datname AS object_name, 'OWNER' AS privilege_type, rt.rolname AS via_role 
-FROM pg_database d JOIN role_tree rt ON d.datdba = rt.roleid
-UNION ALL
-SELECT 'Database' AS level, 'database' AS object_type, d.datname AS object_name, acl.privilege_type, tr.rolname AS via_role 
-FROM pg_database d CROSS JOIN aclexplode(COALESCE(d.datacl, acldefault('d', d.datdba))) acl JOIN all_target_roles tr ON acl.grantee = tr.roleid
+SELECT 'Cluster', 'role_membership', pr.rolname,
+       CASE WHEN pg_has_role((SELECT target_role FROM target)::name, m.roleid, 'USAGE') THEN 'MEMBER'
+            ELSE 'MEMBER (privileges not inherited: only after SET ROLE)'
+       END,
+       t.via
+  FROM pg_auth_members m
+  JOIN pg_roles pr ON pr.oid = m.roleid
+  JOIN all_target_roles t ON t.roleid = m.member
 
 UNION ALL
 
--- =========================================================================
--- C. ŞEMA YETKİLERİ (Sistem şemaları hariç)
--- =========================================================================
-SELECT 'Schema' AS level, 'schema' AS object_type, nspname AS object_name, 'OWNER' AS privilege_type, rt.rolname AS via_role 
-FROM pg_namespace n JOIN role_tree rt ON n.nspowner = rt.roleid 
-WHERE n.nspname NOT LIKE 'pg_%' AND n.nspname != 'information_schema'
-UNION ALL
-SELECT 'Schema' AS level, 'schema' AS object_type, n.nspname AS object_name, acl.privilege_type, tr.rolname AS via_role 
-FROM pg_namespace n CROSS JOIN aclexplode(COALESCE(n.nspacl, acldefault('n', n.nspowner))) acl JOIN all_target_roles tr ON acl.grantee = tr.roleid 
-WHERE n.nspname NOT LIKE 'pg_%' AND n.nspname != 'information_schema'
+SELECT 'Cluster', 'predefined_role', pm.rolname, pm.note, t.via
+  FROM predefined_mapping pm
+  JOIN all_target_roles t ON t.rolname = pm.rolname
 
 UNION ALL
 
--- =========================================================================
--- D. TABLO, VIEW VE SEQUENCE YETKİLERİ (Sistem objeleri hariç)
--- =========================================================================
-SELECT 'Object' AS level, rk.type AS object_type, n.nspname || '.' || c.relname AS object_name, 'OWNER' AS privilege_type, rt.rolname AS via_role 
-FROM pg_class c JOIN role_tree rt ON c.relowner = rt.roleid JOIN relkind_mapping rk ON rk.relkind = c.relkind JOIN pg_namespace n ON n.oid = c.relnamespace 
-WHERE n.nspname NOT LIKE 'pg_%' AND n.nspname != 'information_schema'
-UNION ALL
-SELECT 'Object' AS level, rk.type AS object_type, n.nspname || '.' || c.relname AS object_name, acl.privilege_type, tr.rolname AS via_role 
-FROM pg_class c CROSS JOIN aclexplode(COALESCE(c.relacl, acldefault('r', c.relowner))) acl JOIN all_target_roles tr ON acl.grantee = tr.roleid JOIN relkind_mapping rk ON rk.relkind = c.relkind JOIN pg_namespace n ON n.oid = c.relnamespace 
-WHERE n.nspname NOT LIKE 'pg_%' AND n.nspname != 'information_schema'
+SELECT 'Database', 'database', d.datname, 'OWNER', t.via
+  FROM pg_database d
+  JOIN all_target_roles t ON t.roleid = d.datdba
 
 UNION ALL
 
--- =========================================================================
--- E. FONKSİYON VE PROSEDÜR YETKİLERİ (Sistem objeleri hariç)
--- =========================================================================
-SELECT 'Object' AS level, pk.type AS object_type, n.nspname || '.' || p.proname AS object_name, 'OWNER' AS privilege_type, rt.rolname AS via_role 
-FROM pg_proc p JOIN role_tree rt ON p.proowner = rt.roleid JOIN prokind_mapping pk ON pk.prokind = p.prokind JOIN pg_namespace n ON n.oid = p.pronamespace 
-WHERE n.nspname NOT LIKE 'pg_%' AND n.nspname != 'information_schema'
-UNION ALL
-SELECT 'Object' AS level, pk.type AS object_type, n.nspname || '.' || p.proname AS object_name, acl.privilege_type, tr.rolname AS via_role 
-FROM pg_proc p CROSS JOIN aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) acl JOIN all_target_roles tr ON acl.grantee = tr.roleid JOIN prokind_mapping pk ON pk.prokind = p.prokind JOIN pg_namespace n ON n.oid = p.pronamespace 
-WHERE n.nspname NOT LIKE 'pg_%' AND n.nspname != 'information_schema'
+SELECT 'Database', 'database', d.datname, acl.privilege_type, t.via
+  FROM pg_database d
+ CROSS JOIN aclexplode(COALESCE(d.datacl, acldefault('d', d.datdba))) acl
+  JOIN all_target_roles t ON t.roleid = acl.grantee
 
 UNION ALL
 
--- =========================================================================
--- F. VARSAYILAN YETKİLER (Gelecekte oluşturulacak tablolar vb. için)
--- =========================================================================
-SELECT 
-  'Default_ACL' AS level, 
-  CASE dacl.defaclobjtype WHEN 'r' THEN 'table' WHEN 'S' THEN 'sequence' WHEN 'f' THEN 'function' WHEN 'n' THEN 'schema' ELSE dacl.defaclobjtype::text END AS object_type,
-  COALESCE(n.nspname, 'Global (Tüm Şemalar)') AS object_name,
-  acl.privilege_type, tr.rolname AS via_role
-FROM pg_default_acl dacl
-LEFT JOIN pg_namespace n ON n.oid = dacl.defaclnamespace
-CROSS JOIN aclexplode(dacl.defaclacl) acl
-JOIN all_target_roles tr ON acl.grantee = tr.roleid
-WHERE (n.nspname IS NULL OR (n.nspname NOT LIKE 'pg_%' AND n.nspname != 'information_schema'));
+SELECT 'Schema', 'schema', n.nspname, 'OWNER', t.via
+  FROM pg_namespace n
+  JOIN all_target_roles t ON t.roleid = n.nspowner
+ WHERE n.nspname NOT LIKE 'pg\_%' AND n.nspname <> 'information_schema'
+
+UNION ALL
+
+SELECT 'Schema', 'schema', n.nspname, acl.privilege_type, t.via
+  FROM pg_namespace n
+ CROSS JOIN aclexplode(COALESCE(n.nspacl, acldefault('n', n.nspowner))) acl
+  JOIN all_target_roles t ON t.roleid = acl.grantee
+ WHERE n.nspname NOT LIKE 'pg\_%' AND n.nspname <> 'information_schema'
+
+UNION ALL
+
+SELECT 'Object', rk.type, n.nspname || '.' || c.relname, 'OWNER', t.via
+  FROM pg_class c
+  JOIN relkind_mapping rk ON rk.relkind = c.relkind
+  JOIN pg_namespace n ON n.oid = c.relnamespace
+  JOIN all_target_roles t ON t.roleid = c.relowner
+ WHERE n.nspname NOT LIKE 'pg\_%' AND n.nspname <> 'information_schema'
+
+UNION ALL
+
+SELECT 'Object', rk.type, n.nspname || '.' || c.relname, acl.privilege_type, t.via
+  FROM pg_class c
+  JOIN relkind_mapping rk ON rk.relkind = c.relkind
+  JOIN pg_namespace n ON n.oid = c.relnamespace
+ CROSS JOIN aclexplode(COALESCE(c.relacl,
+                                acldefault(CASE WHEN c.relkind = 'S' THEN 's' ELSE 'r' END::"char", c.relowner))) acl
+  JOIN all_target_roles t ON t.roleid = acl.grantee
+ WHERE n.nspname NOT LIKE 'pg\_%' AND n.nspname <> 'information_schema'
+
+UNION ALL
+
+SELECT 'Column', 'column', n.nspname || '.' || c.relname || '.' || a.attname, acl.privilege_type, t.via
+  FROM pg_attribute a
+  JOIN pg_class c ON c.oid = a.attrelid
+  JOIN pg_namespace n ON n.oid = c.relnamespace
+ CROSS JOIN aclexplode(a.attacl) acl
+  JOIN all_target_roles t ON t.roleid = acl.grantee
+ WHERE a.attacl IS NOT NULL
+   AND a.attnum > 0
+   AND NOT a.attisdropped
+   AND n.nspname NOT LIKE 'pg\_%' AND n.nspname <> 'information_schema'
+
+UNION ALL
+
+SELECT 'Object', pk.type, n.nspname || '.' || p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')', 'OWNER', t.via
+  FROM pg_proc p
+  JOIN prokind_mapping pk ON pk.prokind = p.prokind
+  JOIN pg_namespace n ON n.oid = p.pronamespace
+  JOIN all_target_roles t ON t.roleid = p.proowner
+ WHERE n.nspname NOT LIKE 'pg\_%' AND n.nspname <> 'information_schema'
+
+UNION ALL
+
+SELECT 'Object', pk.type, n.nspname || '.' || p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')', acl.privilege_type, t.via
+  FROM pg_proc p
+  JOIN prokind_mapping pk ON pk.prokind = p.prokind
+  JOIN pg_namespace n ON n.oid = p.pronamespace
+ CROSS JOIN aclexplode(COALESCE(p.proacl, acldefault('f', p.proowner))) acl
+  JOIN all_target_roles t ON t.roleid = acl.grantee
+ WHERE n.nspname NOT LIKE 'pg\_%' AND n.nspname <> 'information_schema'
+
+UNION ALL
+
+SELECT 'Default_ACL',
+       CASE dacl.defaclobjtype WHEN 'r' THEN 'table' WHEN 'S' THEN 'sequence' WHEN 'f' THEN 'function'
+                               WHEN 'T' THEN 'type'  WHEN 'n' THEN 'schema'   ELSE dacl.defaclobjtype::text END,
+       COALESCE(n.nspname, 'all schemas') || ', objects created by ' || pg_get_userbyid(dacl.defaclrole),
+       acl.privilege_type,
+       t.via
+  FROM pg_default_acl dacl
+  LEFT JOIN pg_namespace n ON n.oid = dacl.defaclnamespace
+ CROSS JOIN aclexplode(dacl.defaclacl) acl
+  JOIN all_target_roles t ON t.roleid = acl.grantee
+ WHERE n.nspname IS NULL OR (n.nspname NOT LIKE 'pg\_%' AND n.nspname <> 'information_schema')
+ ORDER BY 1, 2, 3, 4;
