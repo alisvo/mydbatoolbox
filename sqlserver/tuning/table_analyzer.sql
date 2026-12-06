@@ -1,66 +1,22 @@
-/* ============================================================================
-   TABLE INSPECTOR — DBA daily-use script (SQL Server 2017+)
-   ----------------------------------------------------------------------------
-   Shows for a single table:
-     1. Table overview
-     2. Table & index size summary (MB)
-     3. Size breakdown per index
-     4. Column definitions
-     5. Index definitions
-     6. Primary key / unique constraints
-     7. Foreign keys (outgoing - this table references others)
-     8. Foreign keys (incoming - other tables reference this one)
-     9. Check constraints
-    10. Default constraints
-    11. Triggers
-    12. Statistics
-    13. Rowstore fragmentation / physical stats + generated maintenance commands
-    14. Columnstore row group health + generated maintenance commands, if any
-    15. Index usage since last SQL Server service restart / DB attach
-
-   USAGE:
-     Set @DatabaseName, @SchemaName, @TableName below, then execute whole script.
-
-   NOTES:
-     - The full inspection runs inside a dynamic batch after USE [database], so sys.*
-       views and OBJECT_ID() are evaluated in the correct database.
-     - Uses STRING_AGG, available in SQL Server 2017+.
-     - Some DMV sections may require VIEW DATABASE STATE / VIEW SERVER STATE depending
-       on SQL Server version and permissions.
-   ============================================================================ */
-
 SET NOCOUNT ON;
 
-DECLARE @DatabaseName SYSNAME = N'EFF_TEST';
+DECLARE @DatabaseName SYSNAME = N'YourDatabase';
 DECLARE @SchemaName   SYSNAME = N'dbo';
-DECLARE @TableName    SYSNAME = N'EFFArchive';
+DECLARE @TableName    SYSNAME = N'YourTable';
 
--- Fragmentation scan mode:
---   LIMITED  = safest/fastest daily check; default recommended.
---   SAMPLED  = more accurate for large indexes, heavier.
---   DETAILED = most accurate, heaviest; avoid on large busy tables unless needed.
 DECLARE @FragmentationMode NVARCHAR(20) = N'LIMITED';
 
--- Maintenance hint ignores fragmentation percentages below this page count.
--- 1000 pages ~= 8 MB. Adjust if your environment uses a different threshold.
 DECLARE @MinPageCountForFragmentation INT = 1000;
 
--- Default practical thresholds commonly used for index maintenance.
--- 5 <= fragmentation < 30  => REORGANIZE
--- fragmentation >= 30      => REBUILD
 DECLARE @ReorganizeFragmentationPercent DECIMAL(5,2) = 5.00;
 DECLARE @RebuildFragmentationPercent     DECIMAL(5,2) = 30.00;
 
--- Generated commands only. They are NOT executed by this script.
--- User preference: default generated REBUILD commands include ONLINE = ON.
 DECLARE @UseOnlineRebuild BIT = 1;
 DECLARE @UseSortInTempdb  BIT = 1;
 DECLARE @UseLobCompactionForReorganize BIT = 1;
 
--- For partitioned indexes, generate partition-level commands instead of whole-index commands.
 DECLARE @GeneratePartitionLevelCommands BIT = 1;
 
--- Columnstore helper threshold for section 14.
 DECLARE @ColumnstoreDeletedRowsPercentThreshold DECIMAL(5,2) = 20.00;
 
 IF DB_ID(@DatabaseName) IS NULL
@@ -86,6 +42,13 @@ DECLARE @GeneratePartitionLevelCommands BIT = @pGeneratePartitionLevelCommands;
 DECLARE @ColumnstoreDeletedRowsPercentThreshold DECIMAL(5,2) = @pColumnstoreDeletedRowsPercentThreshold;
 DECLARE @FullName   NVARCHAR(517) = QUOTENAME(@SchemaName) + N''.'' + QUOTENAME(@TableName);
 DECLARE @ObjectId   INT = OBJECT_ID(@FullName, N''U'');
+DECLARE @OnlineFallback BIT = 0;
+
+IF @UseOnlineRebuild = 1 AND CAST(SERVERPROPERTY(''EngineEdition'') AS INT) NOT IN (3, 5, 8)
+BEGIN
+    SET @UseOnlineRebuild = 0;
+    SET @OnlineFallback = 1;
+END;
 
 IF @FragmentationMode NOT IN (N''LIMITED'', N''SAMPLED'', N''DETAILED'')
 BEGIN
@@ -115,9 +78,6 @@ BEGIN
     THROW 51001, @ObjErr, 1;
 END;
 
-------------------------------------------------------------------------------
--- 1. TABLE OVERVIEW
-------------------------------------------------------------------------------
 PRINT ''=== 1. TABLE OVERVIEW ==='';
 
 SELECT
@@ -154,9 +114,6 @@ GROUP BY
     t.is_replicated,
     t.lock_escalation_desc;
 
-------------------------------------------------------------------------------
--- 2. TABLE & INDEX SIZE SUMMARY
-------------------------------------------------------------------------------
 PRINT ''=== 2. TABLE / INDEX SIZE SUMMARY (MB) ==='';
 
 SELECT
@@ -173,9 +130,6 @@ SELECT
 FROM sys.dm_db_partition_stats AS ps
 WHERE ps.object_id = @ObjectId;
 
-------------------------------------------------------------------------------
--- 3. SIZE PER INDEX
-------------------------------------------------------------------------------
 PRINT ''=== 3. SIZE PER INDEX (MB) ==='';
 
 SELECT
@@ -216,9 +170,6 @@ GROUP BY
     i.is_disabled
 ORDER BY ReservedMB DESC, ps.index_id;
 
-------------------------------------------------------------------------------
--- 4. COLUMNS
-------------------------------------------------------------------------------
 PRINT ''=== 4. COLUMNS ==='';
 
 SELECT
@@ -258,9 +209,6 @@ LEFT JOIN sys.computed_columns AS cc
 WHERE c.object_id = @ObjectId
 ORDER BY c.column_id;
 
-------------------------------------------------------------------------------
--- 5. INDEX DEFINITIONS
-------------------------------------------------------------------------------
 PRINT ''=== 5. INDEX DEFINITIONS ==='';
 
 SELECT
@@ -316,9 +264,6 @@ WHERE i.object_id = @ObjectId
   AND i.type > 0
 ORDER BY i.index_id;
 
-------------------------------------------------------------------------------
--- 6. PRIMARY KEY / UNIQUE CONSTRAINTS
-------------------------------------------------------------------------------
 PRINT ''=== 6. PRIMARY KEY / UNIQUE CONSTRAINTS ==='';
 
 SELECT
@@ -346,9 +291,6 @@ OUTER APPLY
 WHERE kc.parent_object_id = @ObjectId
 ORDER BY kc.type_desc, kc.name;
 
-------------------------------------------------------------------------------
--- 7. FOREIGN KEYS (outgoing - this table references others)
-------------------------------------------------------------------------------
 PRINT ''=== 7. FOREIGN KEYS (outgoing) ==='';
 
 SELECT
@@ -388,9 +330,6 @@ OUTER APPLY
 WHERE fk.parent_object_id = @ObjectId
 ORDER BY fk.name;
 
-------------------------------------------------------------------------------
--- 8. FOREIGN KEYS (incoming - other tables referencing this one)
-------------------------------------------------------------------------------
 PRINT ''=== 8. FOREIGN KEYS (incoming) ==='';
 
 SELECT
@@ -430,9 +369,6 @@ OUTER APPLY
 WHERE fk.referenced_object_id = @ObjectId
 ORDER BY fk.name;
 
-------------------------------------------------------------------------------
--- 9. CHECK CONSTRAINTS
-------------------------------------------------------------------------------
 PRINT ''=== 9. CHECK CONSTRAINTS ==='';
 
 SELECT
@@ -446,9 +382,6 @@ FROM sys.check_constraints AS cc
 WHERE cc.parent_object_id = @ObjectId
 ORDER BY cc.name;
 
-------------------------------------------------------------------------------
--- 10. DEFAULT CONSTRAINTS
-------------------------------------------------------------------------------
 PRINT ''=== 10. DEFAULT CONSTRAINTS ==='';
 
 SELECT
@@ -459,9 +392,6 @@ FROM sys.default_constraints AS dc
 WHERE dc.parent_object_id = @ObjectId
 ORDER BY dc.name;
 
-------------------------------------------------------------------------------
--- 11. TRIGGERS
-------------------------------------------------------------------------------
 PRINT ''=== 11. TRIGGERS ==='';
 
 SELECT
@@ -483,9 +413,6 @@ OUTER APPLY
 WHERE tr.parent_id = @ObjectId
 ORDER BY tr.name;
 
-------------------------------------------------------------------------------
--- 12. STATISTICS
-------------------------------------------------------------------------------
 PRINT ''=== 12. STATISTICS ==='';
 
 SELECT
@@ -521,9 +448,6 @@ OUTER APPLY sys.dm_db_stats_properties(st.object_id, st.stats_id) AS sp
 WHERE st.object_id = @ObjectId
 ORDER BY st.stats_id;
 
-------------------------------------------------------------------------------
--- 13. ROWSTORE FRAGMENTATION / PHYSICAL STATS + GENERATED MAINTENANCE COMMANDS
-------------------------------------------------------------------------------
 PRINT ''=== 13. ROWSTORE FRAGMENTATION / PHYSICAL STATS + GENERATED MAINTENANCE COMMANDS ==='';
 
 ;WITH phys AS
@@ -586,6 +510,7 @@ SELECT
     ph.forwarded_record_count,
     ph.ForwardedRecordPercent,
     CASE
+        WHEN ph.alloc_unit_type_desc <> N''IN_ROW_DATA'' THEN N''NOT_EVALUATED_LOB_OR_ROW_OVERFLOW''
         WHEN ph.page_count < @MinPageCountForFragmentation THEN N''IGNORE_SMALL_INDEX''
         WHEN ph.IndexTypeId IN (5, 6) THEN N''COLUMNSTORE_SEE_SECTION_14''
         WHEN ph.index_id = 0 AND COALESCE(ph.ForwardedRecordPercent, 0) >= 10 THEN N''HEAP_CONSIDER_REBUILD_OR_CLUSTERED_INDEX''
@@ -595,6 +520,7 @@ SELECT
         ELSE N''CONSIDER_REBUILD''
     END AS MaintenanceHint,
     CASE
+        WHEN ph.alloc_unit_type_desc <> N''IN_ROW_DATA'' THEN NULL
         WHEN ph.page_count < @MinPageCountForFragmentation THEN NULL
         WHEN ph.IndexTypeId IN (5, 6) THEN NULL
         WHEN ph.index_id = 0
@@ -622,10 +548,13 @@ SELECT
         ELSE NULL
     END AS RecommendedCommand,
     CASE
+        WHEN ph.alloc_unit_type_desc <> N''IN_ROW_DATA'' THEN N''Fragmentation is evaluated on IN_ROW_DATA only. LOB and row-overflow pages are compacted by REORGANIZE WITH (LOB_COMPACTION = ON) or by REBUILD.''
         WHEN ph.page_count < @MinPageCountForFragmentation THEN N''No command generated: below minimum page-count threshold.''
         WHEN ph.IndexTypeId IN (5, 6) THEN N''Columnstore command is handled in section 14.''
         WHEN ph.index_id = 0 THEN N''Heap command generated without ONLINE option; consider whether a clustered index is a better long-term fix for forwarded records.''
-        WHEN ph.avg_fragmentation_in_percent >= @RebuildFragmentationPercent THEN N''Generated REBUILD command uses ONLINE = ON by default. It can still briefly block at start/end and can fail for unsupported index/edition/type; remove ONLINE = ON if needed.''
+        WHEN ph.avg_fragmentation_in_percent >= @RebuildFragmentationPercent AND @OnlineFallback = 1 THEN N''Generated REBUILD uses ONLINE = OFF: this edition does not support online index operations, so the index is locked while it is rebuilt.''
+        WHEN ph.avg_fragmentation_in_percent >= @RebuildFragmentationPercent AND @UseOnlineRebuild = 0 THEN N''Generated REBUILD uses ONLINE = OFF (@UseOnlineRebuild = 0): the index is locked while it is rebuilt.''
+        WHEN ph.avg_fragmentation_in_percent >= @RebuildFragmentationPercent THEN N''Generated REBUILD command uses ONLINE = ON by default. It can still briefly block at start/end and can fail for unsupported index types; remove ONLINE = ON if needed.''
         WHEN ph.avg_fragmentation_in_percent >= @ReorganizeFragmentationPercent THEN N''Generated REORGANIZE command is online by nature and single-threaded; no ONLINE = ON option exists for REORGANIZE.''
         ELSE N''No command generated: fragmentation below reorganize threshold.''
     END AS CommandNote,
@@ -639,52 +568,80 @@ ORDER BY
     ph.page_count DESC,
     ph.avg_fragmentation_in_percent DESC;
 
-------------------------------------------------------------------------------
--- 14. COLUMNSTORE ROW GROUP HEALTH + GENERATED MAINTENANCE COMMANDS, IF ANY
-------------------------------------------------------------------------------
 PRINT ''=== 14. COLUMNSTORE ROW GROUP HEALTH + GENERATED MAINTENANCE COMMANDS, IF ANY ==='';
 
 SELECT
-    rg.index_id,
-    i.name AS IndexName,
-    i.type_desc AS IndexType,
-    rg.partition_number,
-    rg.row_group_id,
-    rg.state_desc,
-    rg.total_rows,
-    rg.deleted_rows,
-    CONVERT(DECIMAL(9, 2), 100.0 * rg.deleted_rows / NULLIF(rg.total_rows, 0)) AS DeletedRowsPercent,
-    rg.size_in_bytes / 1024.0 / 1024.0 AS SizeMB,
+    x.index_id,
+    x.IndexName,
+    x.IndexType,
+    x.partition_number,
+    x.row_group_id,
+    x.state_desc,
+    x.total_rows,
+    x.deleted_rows,
+    x.DeletedRowsPercent,
+    x.SizeMB,
     CASE
-        WHEN rg.total_rows = 0 THEN N''EMPTY_ROWGROUP''
-        WHEN 100.0 * rg.deleted_rows / NULLIF(rg.total_rows, 0) >= @ColumnstoreDeletedRowsPercentThreshold THEN N''CONSIDER_COLUMNSTORE_REORGANIZE''
+        WHEN x.total_rows = 0 THEN N''EMPTY_ROWGROUP''
+        WHEN x.Qualifies = 1 THEN N''CONSIDER_COLUMNSTORE_REORGANIZE''
         ELSE N''OK''
     END AS MaintenanceHint,
     CASE
-        WHEN rg.total_rows > 0
-         AND 100.0 * rg.deleted_rows / NULLIF(rg.total_rows, 0) >= @ColumnstoreDeletedRowsPercentThreshold
-            THEN N''ALTER INDEX '' + QUOTENAME(i.name) + N'' ON '' + @FullName + N'' REORGANIZE;''
+        WHEN x.Qualifies = 1 AND x.QualifyingRank = 1
+            THEN N''ALTER INDEX '' + QUOTENAME(x.IndexName) + N'' ON '' + @FullName + N'' REORGANIZE''
+               + CASE WHEN @GeneratePartitionLevelCommands = 1 AND x.PartitionCount > 1
+                      THEN N'' PARTITION = '' + CONVERT(NVARCHAR(20), x.partition_number)
+                      ELSE N'''' END
+               + N'';''
         ELSE NULL
     END AS RecommendedCommand,
     CASE
-        WHEN rg.total_rows = 0 THEN N''No command generated: empty rowgroup.''
-        WHEN 100.0 * rg.deleted_rows / NULLIF(rg.total_rows, 0) >= @ColumnstoreDeletedRowsPercentThreshold THEN N''Columnstore REORGANIZE can help clean up deleted rows / rowgroups. Review before running on very large tables.''
+        WHEN x.total_rows = 0 THEN N''No command generated: empty rowgroup.''
+        WHEN x.Qualifies = 1 AND x.QualifyingRank = 1 THEN N''Columnstore REORGANIZE can help clean up deleted rows / rowgroups. One command per index partition. Review before running on very large tables.''
+        WHEN x.Qualifies = 1 THEN N''Covered by the command on the first qualifying rowgroup of this partition.''
         ELSE N''No command generated: deleted row percentage below threshold.''
     END AS CommandNote,
     @ColumnstoreDeletedRowsPercentThreshold AS DeletedRowsThresholdPercent
-FROM sys.dm_db_column_store_row_group_physical_stats AS rg
-JOIN sys.indexes AS i
-    ON i.object_id = rg.object_id
-   AND i.index_id = rg.index_id
-WHERE rg.object_id = @ObjectId
+FROM
+(
+    SELECT
+        rg.index_id,
+        i.name AS IndexName,
+        i.type_desc AS IndexType,
+        rg.partition_number,
+        rg.row_group_id,
+        rg.state_desc,
+        rg.total_rows,
+        rg.deleted_rows,
+        CONVERT(DECIMAL(9, 2), 100.0 * rg.deleted_rows / NULLIF(rg.total_rows, 0)) AS DeletedRowsPercent,
+        rg.size_in_bytes / 1024.0 / 1024.0 AS SizeMB,
+        q.Qualifies,
+        ROW_NUMBER() OVER (PARTITION BY rg.index_id, rg.partition_number, q.Qualifies ORDER BY rg.row_group_id) AS QualifyingRank,
+        pc.PartitionCount
+    FROM sys.dm_db_column_store_row_group_physical_stats AS rg
+    JOIN sys.indexes AS i
+        ON i.object_id = rg.object_id
+       AND i.index_id = rg.index_id
+    CROSS APPLY
+    (
+        SELECT CASE WHEN rg.total_rows > 0
+                     AND 100.0 * rg.deleted_rows / NULLIF(rg.total_rows, 0) >= @ColumnstoreDeletedRowsPercentThreshold
+                    THEN 1 ELSE 0 END AS Qualifies
+    ) AS q
+    OUTER APPLY
+    (
+        SELECT COUNT(*) AS PartitionCount
+        FROM sys.partitions AS p2
+        WHERE p2.object_id = rg.object_id
+          AND p2.index_id = rg.index_id
+    ) AS pc
+    WHERE rg.object_id = @ObjectId
+) AS x
 ORDER BY
-    rg.index_id,
-    rg.partition_number,
-    rg.row_group_id;
+    x.index_id,
+    x.partition_number,
+    x.row_group_id;
 
-------------------------------------------------------------------------------
--- 15. INDEX USAGE SINCE LAST RESTART / DB ATTACH
-------------------------------------------------------------------------------
 PRINT ''=== 15. INDEX USAGE SINCE LAST RESTART / DB ATTACH ==='';
 
 SELECT
@@ -732,6 +689,4 @@ EXEC sys.sp_executesql
     @pUseLobCompactionForReorganize = @UseLobCompactionForReorganize,
     @pGeneratePartitionLevelCommands = @GeneratePartitionLevelCommands,
     @pColumnstoreDeletedRowsPercentThreshold = @ColumnstoreDeletedRowsPercentThreshold;
-
-
 

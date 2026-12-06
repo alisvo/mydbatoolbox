@@ -21,17 +21,17 @@ WHERE  database_id > 4 AND state_desc = 'ONLINE';
 
 IF @sql IS NOT NULL EXEC sys.sp_executesql @sql;
 
-WITH activity AS        -- kullanici sorgu aktivitesi (restart'tan beri)
+WITH activity AS
 (
     SELECT  database_id,
             SUM(user_seeks + user_scans + user_lookups) AS user_reads,
             SUM(user_updates)                           AS user_writes,
-            GREATEST(MAX(last_user_seek), MAX(last_user_scan),
-                     MAX(last_user_lookup), MAX(last_user_update)) AS last_touch
+            (SELECT MAX(v) FROM (VALUES (MAX(last_user_seek)), (MAX(last_user_scan)),
+                                        (MAX(last_user_lookup)), (MAX(last_user_update))) AS x(v)) AS last_touch
     FROM    sys.dm_db_index_usage_stats
     GROUP BY database_id
 ),
-io AS                   -- fiziksel disk aktivitesi (restart'tan beri)
+io AS
 (
     SELECT  mf.database_id,
             mf.file_id,
@@ -72,8 +72,12 @@ SELECT  c.database_name,
              WHEN c.used_mb < 2000 THEN 'ORTA - dakikalar'
              ELSE 'AGIR - rebuild gerekir' END                          AS effort,
         'USE ' + QUOTENAME(c.database_name) + '; DBCC SHRINKFILE ('
-          + QUOTENAME(c.logical_name) + ', ' + CAST(c.target_mb AS varchar(10))
-          + ') WITH WAIT_AT_LOW_PRIORITY (ABORT_AFTER_WAIT = SELF);'    AS shrink_cmd
+          + QUOTENAME(c.logical_name) + ', ' + CAST(c.target_mb AS varchar(10)) + ')'
+          + CASE WHEN CAST(SERVERPROPERTY('ProductMajorVersion') AS int) >= 16
+                   OR CAST(SERVERPROPERTY('EngineEdition') AS int) = 8
+                 THEN ' WITH WAIT_AT_LOW_PRIORITY (ABORT_AFTER_WAIT = SELF)'
+                 ELSE '' END
+          + ';'                                                         AS shrink_cmd
 FROM    calc AS c
 LEFT JOIN activity AS a ON a.database_id = c.database_id
 LEFT JOIN io       AS i ON i.database_id = c.database_id
@@ -81,5 +85,5 @@ LEFT JOIN io       AS i ON i.database_id = c.database_id
                                         WHERE database_id = c.database_id
                                           AND name = c.logical_name)
 WHERE   c.current_mb - c.target_mb >= 500
-ORDER BY CASE WHEN a.last_touch IS NULL THEN 0 ELSE 1 END,   -- olu olanlar once
+ORDER BY CASE WHEN a.last_touch IS NULL THEN 0 ELSE 1 END,
          gain_gb DESC;

@@ -37,9 +37,9 @@ usage_by_db AS
             d.is_auto_close_on,
             ISNULL(SUM(ius.user_seeks + ius.user_scans + ius.user_lookups), 0) AS user_reads,
             ISNULL(SUM(ius.user_updates), 0)                                   AS user_writes,
-            GREATEST(MAX(ius.last_user_seek),
-                     MAX(ius.last_user_scan),
-                     MAX(ius.last_user_lookup))  AS last_user_read,
+            (SELECT MAX(v) FROM (VALUES (MAX(ius.last_user_seek)),
+                                        (MAX(ius.last_user_scan)),
+                                        (MAX(ius.last_user_lookup))) AS x(v)) AS last_user_read,
             MAX(ius.last_user_update)            AS last_user_write
     FROM    sys.databases AS d
     LEFT JOIN sys.dm_db_index_usage_stats AS ius
