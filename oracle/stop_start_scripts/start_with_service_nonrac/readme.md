@@ -63,6 +63,21 @@ Ayarlar unit dosyasında `Environment=` satırlarıyla yapılır.
 
 `TimeoutStopSec` değeri, kabaca **DB sayısı × (SHUTDOWN_TIMEOUT + 60)** değerinden büyük olmalı; varsayılan 3600. Daha kısa olursa systemd, kapanış bitmeden süreçleri öldürür.
 
+### Unit dosyasındaki satırlar neden böyle?
+
+Unit dosyası `/home/oracle/scripts/oracle-db.service` olarak tutulur, kurulumda `/etc/systemd/system/oracle-db.service` olarak kopyalanır (bkz. 5.3).
+
+| Satır | Neden |
+|---|---|
+| `Type=oneshot` + `RemainAfterExit=yes` | `db_start.sh` işini bitirip çıkar; unit yine de `active` kalır. Böylece kapanışta systemd `ExecStop`'u (`db_stop.sh`) çalıştırır. |
+| `User=oracle`, `Group=oinstall` | Scriptler root ile çalıştırılırsa kendini reddeder. |
+| `LimitNOFILE`, `LimitNPROC`, `LimitSTACK`, `LimitMEMLOCK` | systemd `/etc/security/limits.conf`'u **okumaz**. Oracle'ın ihtiyaç duyduğu limitler burada verilir. Verilmezse servisten açılan instance'lar OS varsayılan limitleriyle çalışır. |
+| `KillMode=process` | `ExecStart` hata ile biterse systemd cgroup'taki **tüm** süreçleri öldürür; buna o ana kadar açılmış instance'lar da dahildir. Bu ayarla sadece script süreci sonlandırılır. |
+| `ExecStart=-...`, `ExecStop=-...` (baştaki `-`) | Bir DB açılamasa da unit `active` kalır. `-` olmazsa unit `failed` olur; `failed` bir unit için reboot'ta `ExecStop` hiç çalışmaz ve açık DB'ler öldürülür. Hatalar journal'da `HATA` satırlarıyla görünür: `journalctl -u oracle-db`. |
+| `TimeoutStartSec=1800` | Birden fazla DB'nin açılması ve broker'ın beklenmesi için süre. |
+| `TimeoutStopSec=3600` | Yukarıdaki formüle göre: DB'ler sırayla kapanır. |
+| `Environment=...` | Bkz. 4. bölümdeki tablo. `MOUNT_SIDS` gerekiyorsa buraya eklenir (bkz. 5.2). |
+
 ## 5. Kurulum
 
 ### Hangi adım hangi kullanıcıyla?
@@ -223,7 +238,36 @@ systemctl daemon-reload
 
 DB'leri şimdi kapatmadan otomatik başlatmayı iptal etmek için `systemctl disable oracle-db` (`--now` olmadan) yeterlidir. Servis bu boot'ta hâlâ aktif olduğu için bir sonraki kapanışta `db_stop.sh` son bir kez çalışır; sonraki açılışlarda servis hiç devreye girmez.
 
-## 10. Örnek test kaydı — physical standby, broker yok
+## 10. Scriptlerin iç işleyişi
+
+Scriptlerde yorum satırı yoktur. Bakım yapacak kişinin bilmesi gerekenler burada.
+
+### Ortak
+
+- **oratab okuma:** `SID:ORACLE_HOME:Y` satırları alınır. Satır sonu yorumları, boşluklar, `*`, `+ASM` ve `-MGMTDB` satırları atlanır. Sıra korunur, aynı SID iki kez yazılmışsa bir kez işlenir.
+- **Ortam (`ora_env`):** her DB ve her ORACLE_HOME için `ORACLE_HOME`, `ORACLE_SID`, `PATH`, `LD_LIBRARY_PATH`, `NLS_LANG=AMERICAN_AMERICA.AL32UTF8` ve `ORACLE_BASE` (`orabase` ile) yeniden ayarlanır, `TWO_TASK` temizlenir. `PATH` her seferinde başlangıçtaki değerden kurulur; farklı home'lar birikmez. Scriptler `LC_ALL=C` ile ve `/` dizininde çalışır.
+- **SQL çalıştırma (`sql`):** `sqlplus -S -L / as sysdba` ile çalışır, `whenever sqlerror exit failure` kullanır. Başarılıysa sadece dolu satırları döner; hata varsa ilk ORA-/SP2- satırlarını stderr'e (journal'a) yazar ve 1 döner.
+- **Listener tespiti:** `listener.ora` `TNS_ADMIN`'den, yoksa `orabasehome`'dan (read-only Oracle home desteği) bulunur. 1. sütundan başlayan, değerinde `ADDRESS` ya da `DESCRIPTION` geçen ve adı `SID_LIST_` ile başlamayan her girdi bir listener sayılır. Hiç bulunamazsa `LISTENER` kullanılır. Bir listener'ın çalışıp çalışmadığına `lsnrctl status` çıktısındaki `Uptime` ile bakılır.
+- **Hata izolasyonu:** her DB ve listener ayrı ele alınır; hata alanlar `FAILED` listesinde toplanır, en sonda `BİTTİ — hatalı: ...` yazılır ve exit 1 dönülür.
+
+### `db_start.sh`
+
+- Instance çalışmıyorsa (pmon yoksa) `startup` yapılır; `MOUNT_SIDS` içindeyse `startup mount`. `startup` çıktısı doğrudan journal'a gider.
+- Açılış sonrası durum `v$instance` ile kontrol edilir; `MOUNTED` ya da `OPEN` değilse DB hatalı sayılır.
+- Primary `MOUNT`'ta kaldıysa (örneğin `MOUNT_SIDS` içindeydi ama rolü primary'ye döndü) `alter database open` yapılır.
+- Rol `PRIMARY` ya da `PHYSICAL STANDBY` değilse (snapshot standby vb.) Data Guard adımı yapılmaz.
+- **Broker varsa (`dg_broker_start=TRUE`):** `dgmgrl -silent / "show database ..."` ORA-16525 (broker henüz hazır değil) döndükçe 5 saniyede bir, en fazla `BROKER_WAIT` saniye beklenir. ORA-16532 (broker açık ama konfigürasyon yok) gelirse broker'sız yönteme geçilir. Intended state zaten `TRANSPORT-ON` (primary) ya da `APPLY-ON` (standby) ise dokunulmaz; değilse `edit database ... set state` ile düzeltilir ve çıktıda `Succeeded` aranır.
+- **Broker yoksa:** primary'de `target='STANDBY'` olup durumu `DEFERRED` ya da `ERROR` olan destinasyonlar `log_archive_dest_state_N=ENABLE scope=both` yapılır. Standby'da `v$dataguard_process`'te MRP yoksa `recover managed standby database disconnect from session` çalıştırılır.
+
+### `db_stop.sh`
+
+- pmon yoksa DB "zaten kapalı" sayılır.
+- Rol ve broker bilgisi okunur. Instance `NOMOUNT`'taysa bu sorgu boş döner; sorun değildir, kapanışa devam edilir.
+- Broker'sız standby'da MRP çalışıyorsa önce `cancel` edilir. Cancel başarısız olursa uyarı yazılır ve kapanışa devam edilir.
+- `shutdown immediate`, `timeout -k 10 SHUTDOWN_TIMEOUT` ile çalışır. Ardından pmon'un kaybolması en fazla 15 saniye beklenir. Kaybolmazsa `shutdown abort` yapılır ve tekrar 15 saniye beklenir.
+- Listener'lar, bütün DB'ler kapandıktan sonra durdurulur; tespit `db_start.sh` ile aynıdır.
+
+## 11. Örnek test kaydı — physical standby, broker yok
 
 | Adım | Test | Sonuç |
 |---|---|---|

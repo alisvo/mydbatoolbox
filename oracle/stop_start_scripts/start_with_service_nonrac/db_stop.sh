@@ -1,21 +1,10 @@
 #!/usr/bin/env bash
-# db_stop.sh — /etc/oratab'da :Y olan instance'ları kapatır, en sonda listener'ları durdurur
-#   Ortam: 19c+, single instance, non-ASM/Grid/RAC, physical standby
-#
-#   - Data Guard durumu DEĞİŞTİRİLMEZ (TRANSPORT-OFF / APPLY-OFF / DEFER yapılmaz).
-#     Broker intended state'i kalıcı saklar; DB açılınca transport/apply kendiliğinden
-#     döner, aradaki redo boşluğu (gap) otomatik kapanır.
-#   - Broker'sız standby: MRP varsa önce CANCEL edilir.
-#   - shutdown immediate; SHUTDOWN_TIMEOUT içinde bitmezse shutdown abort.
-#   - Bir DB'nin hatası diğerlerini durdurmaz; hata varsa exit 1.
-#   oracle kullanıcısıyla çalıştırın (systemd: User=oracle).
-
 set -uo pipefail
 export LC_ALL=C
 cd / || exit 1
 
 ORATAB=${ORATAB:-/etc/oratab}
-SHUTDOWN_TIMEOUT=${SHUTDOWN_TIMEOUT:-600}   # DB başına shutdown immediate süresi (sn)
+SHUTDOWN_TIMEOUT=${SHUTDOWN_TIMEOUT:-600}
 BASE_PATH=$PATH
 FAILED=()
 
@@ -29,14 +18,14 @@ SQL
 
 log() { echo "$(date '+%F %T') $*"; }
 
-ora_env() {  # $1=ORACLE_HOME [$2=SID]
+ora_env() {
   export ORACLE_HOME=$1 ORACLE_SID=${2:-} PATH="$1/bin:$BASE_PATH" LD_LIBRARY_PATH="$1/lib"
   export NLS_LANG=AMERICAN_AMERICA.AL32UTF8
   ORACLE_BASE=$("$1/bin/orabase"); export ORACLE_BASE
   unset TWO_TASK
 }
 
-sql() {  # $1=SQL -> dolu satırlar; hata -> ORA satırları stderr'e, rc 1
+sql() {
   local out
   out=$(sqlplus -S -L / as sysdba 2>&1 <<EOF
 whenever sqlerror exit failure
@@ -50,14 +39,14 @@ EOF
 
 pmon_up() { pgrep -f "^ora_pmon_$1\$" >/dev/null; }
 
-wait_down() {  # $1=SID — pmon'un kaybolmasını en fazla 15 sn bekle
+wait_down() {
   for _ in {1..15}; do pmon_up "$1" || return 0; sleep 1; done
   return 1
 }
 
 lsnr_up() { [[ $(lsnrctl status "$1" 2>&1) == *Uptime* ]]; }
 
-stop_listeners() {  # $1=ORACLE_HOME — tespit db_start.sh ile aynı
+stop_listeners() {
   local f l names
   ora_env "$1"
   f="${TNS_ADMIN:-$(orabasehome)/network/admin}/listener.ora"
@@ -75,12 +64,12 @@ stop_listeners() {  # $1=ORACLE_HOME — tespit db_start.sh ile aynı
   done
 }
 
-stop_db() {  # $1=SID $2=ORACLE_HOME
+stop_db() {
   local sid=$1 role bkr n
   ora_env "$2" "$sid"
   pmon_up "$sid" || { log "$sid: zaten kapalı"; return 0; }
 
-  IFS='|' read -r role bkr <<<"$(sql "$Q_INFO" 2>/dev/null)"   # NOMOUNT'ta boş gelir, sorun değil
+  IFS='|' read -r role bkr <<<"$(sql "$Q_INFO" 2>/dev/null)"
   log "$sid: rol=${role:-?}, broker=${bkr:-?}"
 
   if [[ $role == "PHYSICAL STANDBY" && $bkr != TRUE ]]; then
@@ -102,7 +91,6 @@ stop_db() {  # $1=SID $2=ORACLE_HOME
   log "$sid: kapandı"
 }
 
-# ------------------------------------------------------------------ main
 ((EUID != 0)) || { log "HATA: root ile değil, oracle kullanıcısıyla çalıştırın"; exit 1; }
 [[ -r $ORATAB ]] || { log "HATA: $ORATAB okunamıyor"; exit 1; }
 
