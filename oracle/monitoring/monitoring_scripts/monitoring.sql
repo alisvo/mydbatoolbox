@@ -1,4 +1,4 @@
-DEFINE mon_version = "2.7.0"
+DEFINE mon_version = "2.8.0"
 
 SET TERMOUT ON
 SET TRIMSPOOL ON

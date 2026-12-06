@@ -34,13 +34,16 @@ Nothing database specific has to be configured. Without an argument, `monitoring
 **How the `ORACLE_HOME` is found** (first match wins):
 
 1. The binary the instance's pmon process runs: `/proc/<pid>/exe` → `$ORACLE_HOME/bin/oracle`. This works when the instance runs as the same OS user as the script.
-2. `/etc/oratab`, by SID, then by the SID without its trailing RAC instance number (`PRODDB1` → `PRODDB`).
+2. `/etc/oratab`, by SID, then by the SID without its trailing instance number (`PRODDB1` → `PRODDB` for RAC, `PRODDB_1` → `PRODDB` for RAC One Node).
 
 If neither works, an alert email is sent for that instance instead of skipping it silently.
 
-> **Note:** In auto-discovery mode an instance that is **down** has no pmon process, so it is not checked and no alert is sent for it. Pass the SID explicitly (`monitoring.sh PRODDB1`) for databases that must alert when they are down.
-
 ASM (`asm_pmon_`), MGMTDB (`mdb_pmon_`) and APX instances are not database instances and are left out.
+
+**Host checks** (only without an argument, once per run):
+
+- **Instance down:** every `/etc/oratab` entry flagged `:Y` must have a running instance. Otherwise an alert email is sent for it. RAC and RAC One Node instance names (`PRODDB1`, `PRODDB_1` for the oratab entry `PRODDB`) count as running, unless that instance name is itself an oratab entry of its own. `+ASM`, `-MGMTDB` and `*` entries are ignored. To silence a database that is down on purpose, set it to `:N`.
+- **Listener:** at least one `tnslsnr` process must run on the host, from any Oracle Home or the Grid home. Checked only when the host has a running instance or a `:Y` oratab entry. The alert email comes with the subject `DB Health Alert: LISTENER @ <host>`.
 
 ---
 
@@ -57,6 +60,8 @@ ASM (`asm_pmon_`), MGMTDB (`mdb_pmon_`) and APX instances are not database insta
 | ⚙️ Parameter limits | `sessions` or `processes` utilization above **90%** | Instance |
 | 📦 Archiver | Archiver `FAILED` or database status not `ACTIVE` | Instance |
 | 📜 Alert log | A critical message in the last 30 minutes, see [Alert log check](#alert-log-check) | Instance (each instance reads its own log) |
+| 🔌 Instance down | An `/etc/oratab` entry flagged `:Y` has no running instance | Host · without an argument only |
+| 🎧 Listener | No `tnslsnr` process on the host | Host · without an argument only |
 | 🛡️ Data Guard | See below | Database · Data Guard configurations only |
 
 ### RAC: one mail per issue
@@ -113,6 +118,10 @@ cron (every 30 min)
             ├─► Lock (flock): skip if the previous run is still active
             │
             ├─► Find running instances (ora_pmon_<SID>) and each ORACLE_HOME
+            │
+            ├─► Host checks (no argument only):
+            │     ├─► oratab :Y entry without a running instance? → mail
+            │     └─► no tnslsnr process? → mail
             │
             ├─► For each instance:
             │     ├─► timeout SQLPLUS_TIMEOUT_SEC sqlplus -s / as sysdba @monitoring.sql
@@ -217,11 +226,9 @@ crontab -e
 */30 * * * * /home/oracle/scripts/monitoring/monitoring.sh >> /home/oracle/scripts/monitoring/log/cron.log 2>&1
 ```
 
-> **Alert when a database is down:** Auto-discovery only sees running instances. To get an alert when a specific database is down, give it its own line with the SID instead:
-> ```cron
-> */30 * * * * /home/oracle/scripts/monitoring/monitoring.sh PRODDB1 >> /home/oracle/scripts/monitoring/log/cron_PRODDB1.log 2>&1
-> ```
-> Don't combine both styles for the same instance, or it is checked twice.
+This one line also alerts when a database flagged `:Y` in `/etc/oratab` is down, or when no listener runs on the host.
+
+> **Single SID mode:** `monitoring.sh PRODDB1` checks only that instance and mails if it is not running. It skips the host checks (instance down, listener). Don't combine it with the line above for the same instance, or it is checked twice.
 
 ---
 
@@ -235,7 +242,7 @@ crontab -e
 | `ORACLE_BASE` | `/home/oracle/scripts/monitoring` | Script directory |
 | `LOG_DIR` | `${ORACLE_BASE}/log` | Reports and archived alerts |
 | `SQL_SCRIPT` | `monitoring.sql` | Report script, relative to `ORACLE_BASE` |
-| `ORATAB` | `/etc/oratab` | Fallback for finding an instance's `ORACLE_HOME` |
+| `ORATAB` | `/etc/oratab` | Databases that must be running (`:Y` entries) and fallback for finding an instance's `ORACLE_HOME` |
 | `SQLPLUS_TIMEOUT_SEC` | `600` | sqlplus is killed after this many seconds and a mail says so; `0` disables |
 | `LOG_RETENTION_DAYS` | `30` | Archived reports older than this are deleted; `0` keeps everything |
 | `MAX_MAIL_KB` | `512` | Last line of defence on mail size: the body is cut beyond this size and the mail says where the full report was kept. `monitoring.sql` already caps its unbounded sections, so this should not fire; an oversized mail could be rejected by the SMTP server. `0` disables |
@@ -336,6 +343,8 @@ The scripts carry no comments. This section records the rules they rely on, so a
 - When `sqlplus` fails before printing the report (logon denied, killed by the timeout), there is no `<html>` line. The raw output is then wrapped in HTML, otherwise `send_alert`, which keeps only what follows `<html>`, would send an empty mail.
 - The mail payload file name includes the SID. Several instances can alert in the same second and must not overwrite each other's payload.
 - `HOST_SHORT` is resolved after `PATH` is set, because cron starts with a minimal `PATH`.
+- Instance down: a running instance counts for an oratab entry when the names are equal, or when it is the entry name plus an instance number (`_?[0-9]+`) and the instance name is not an oratab entry itself. Without that last rule, a separate database `ORCL2` would hide a stopped `ORCL`.
+- Listener: only processes whose program (first word of the command line) is `tnslsnr` count, so a `tail` of the listener log does not.
 
 ---
 
