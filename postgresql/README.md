@@ -6,6 +6,7 @@ The scripts carry no comments; this file explains what they do, how to run them 
 |---|---|
 | [misc/general_dbcheck.sql](misc/general_dbcheck.sql) | One-shot health report of a server and the current database |
 | [operations/grant_default_privileges.sql](operations/grant_default_privileges.sql) | Creates a read/write role for an application, including privileges on tables created later |
+| [operations/create_read_only_azure_pg_flexible.sql](operations/create_read_only_azure_pg_flexible.sql) | Creates a login that can read every table in every database of the server |
 | [misc/check_all_privs_of_user.sql](misc/check_all_privs_of_user.sql) | Lists every privilege a role has, directly or through other roles |
 | [tuning/last_7_days_performance.sql](tuning/last_7_days_performance.sql) | Daily workload summary from Azure Query Store |
 
@@ -83,6 +84,39 @@ The creator roles also need `CREATE` on the schema to create tables. Since Postg
 ### Why existing objects are granted one by one
 
 `GRANT ... ON ALL TABLES IN SCHEMA` fails as a whole as soon as the schema holds one table the current user cannot grant on. A non-superuser admin would then get nothing at all. The script grants each object separately and lists the ones it skipped.
+
+---
+
+## create_read_only_azure_pg_flexible.sql
+
+Creates a server-wide read-only login, for reporting tools or support staff. Set the role name in the first line (`v_role`, default `newuser23`) and run it in pgAdmin's Query Tool, connected to any database. Requires PostgreSQL 14 or later. Running it again is safe.
+
+| Step | What it does |
+|---|---|
+| Role | Creates the role with `LOGIN` and **no password** if it does not exist yet |
+| `pg_read_all_data` | Grants it: `SELECT` on every table, view and sequence and `USAGE` on every schema, in every database, including objects created later. No per-table grants or default privileges are needed |
+| `CONNECT` | Grants `CONNECT` on every database that accepts connections, except `azure_maintenance` and `azure_sys`. This matters only where `CONNECT` was revoked from `PUBLIC`; databases created later need another run |
+| Read-only default | `ALTER ROLE ... SET default_transaction_read_only = on`, so sessions start read-only and DDL or writes fail even where some privilege would allow them. The user can switch it off with `SET`, so it is a safety net, not a security boundary |
+| PostgreSQL 14 | Warns that `PUBLIC` can still create objects in schema `public` on 14, so the user could create tables there; `REVOKE CREATE ON SCHEMA public FROM PUBLIC;` in each database closes that (default since 15) |
+
+### Setting the password
+
+The script deliberately does not set a password. After it runs, open **pgAdmin > Tools > PSQL Tool** (or right-click the server > PSQL Tool) and run:
+
+```
+\password newuser23
+```
+
+psql asks for the password twice, turns it into a SCRAM-SHA-256 hash on the client and sends only the hash. `CREATE ROLE ... PASSWORD 'plain text'`, by contrast, sends the password as text: it ends up in the server log when statements are logged, can appear in `pg_stat_statements`, and stays in the query history and in any script file kept in git. With `log_statement = all` the test showed exactly that: `\password` logged only the hash, `CREATE ROLE ... PASSWORD` logged the password itself.
+
+PSQL Tool needs psql's location set in pgAdmin (**Preferences > Paths > Binary paths**). Desktop pgAdmin normally has it. A central web pgAdmin may have PSQL Tool disabled by its administrator.
+
+### Scope and caveats
+
+- `pg_read_all_data` reads **everything**, in all databases. For a user that may only read one database or schema, grant `SELECT` per schema instead, with default privileges as in `grant_default_privileges.sql`.
+- It does not bypass row-level security. On tables with RLS policies the user sees only the rows the policies allow.
+- Granting `pg_read_all_data` needs a superuser or a role that holds it `WITH ADMIN OPTION`. Otherwise the script stops with that message, and nothing is created: the `DO` block is one transaction. Whether the Azure admin may grant it was not tested here.
+- A non-owner admin gets `no privileges were granted for "<database>"` warnings for databases it does not own; run as the database owner for those.
 
 ---
 
@@ -169,5 +203,6 @@ Notes:
 - **Health check:** large and partitioned tables, dead tuples, long open transactions, a blocked session and an inactive replication slot. Also WAL receivers connected over the Unix socket, and a standby built with `pg_basebackup` that has a cascaded receiver.
 - **Privilege report:** inherited memberships, `WITH INHERIT FALSE` and `NOINHERIT` roles, column grants, foreign tables, sequences, default privileges and predefined roles.
 - **Grant template:** run as a superuser and as a non-superuser, Azure-like admin.
+- **Read-only login:** run as a superuser and as a non-superuser admin, run twice, password set with `\password`. Login checked over a password-authenticated (`scram-sha-256`) connection, with the right and a wrong password. Reads, writes and DDL tried, and the server log compared for both password methods.
 
 `last_7_days_performance.sql` was only run against a table that mimics `qs_view`.
