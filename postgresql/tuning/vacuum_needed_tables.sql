@@ -71,6 +71,7 @@ base AS (
     JOIN pg_class c ON c.oid = s.relid
     JOIN table_options o ON o.relid = s.relid
     WHERE c.relkind IN ('r', 'm')
+      AND c.relpersistence <> 't'
 ),
 scored AS (
     SELECT
