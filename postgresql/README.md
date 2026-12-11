@@ -9,6 +9,10 @@ The scripts carry no comments; this file explains what they do, how to run them 
 | [operations/create_read_only_azure_pg_flexible.sql](operations/create_read_only_azure_pg_flexible.sql) | Creates a login that can read every table in every database of the server |
 | [misc/check_all_privs_of_user.sql](misc/check_all_privs_of_user.sql) | Lists every privilege a role has, directly or through other roles |
 | [tuning/last_7_days_performance.sql](tuning/last_7_days_performance.sql) | Daily workload summary from Azure Query Store |
+| [tuning/vacuum_needed_tables.sql](tuning/vacuum_needed_tables.sql) | Tables that need VACUUM and/or ANALYZE, with the reason and a ready command |
+| [tuning/finding_non_analyze_tables.sql](tuning/finding_non_analyze_tables.sql) | Tables with missing, partial or stale planner statistics |
+| [tuning/xid_wraparound_check.sql](tuning/xid_wraparound_check.sql) | Transaction ID and multixact age per database, and the tables that hold it back |
+| [tuning/table_statistics_query.sql](tuning/table_statistics_query.sql) | Full statistics profile of the tables you name |
 
 The other files in this folder are not documented here yet.
 
@@ -148,6 +152,71 @@ Cluster and database rows cover the whole server. Schema, object, column and def
 
 ---
 
+## Vacuum, analyze and wraparound
+
+`general_dbcheck.sql` shows the top 5 tables by dead tuples and the top 3 databases by age, enough to notice a problem. The scripts below are the drill-down: why, which table, and what to run. All of them work on the database you are connected to, except the database-level part of `xid_wraparound_check.sql`, which covers the whole server.
+
+### vacuum_needed_tables.sql
+
+Lists the tables that autovacuum should have processed, or that need attention, with a `maintenance_suggestion`, the `reason` and a `suggested_command`.
+
+- Thresholds are computed the way autovacuum computes them: `threshold + scale_factor × reltuples`, using the table's own `autovacuum_*` settings when it has them.
+- A table is flagged when its dead tuples or changed rows exceed those thresholds, when it has 10% or more dead tuples and at least 10,000 of them, or when it has never been analyzed. "Never analyzed" means no analyze time and no statistics (`reltuples <= 0`), so a table whose timestamps were lost in a restart is not reported.
+- `CHECK_AUTOVACUUM_DISABLED` comes first: tables with `autovacuum_enabled = false` are never vacuumed or analyzed automatically.
+- Being over a threshold means autovacuum should already be working on the table. A table that stays in the list is a sign that autovacuum is falling behind or blocked.
+- Temporary tables are left out: autovacuum cannot process them, and neither can another session.
+
+### finding_non_analyze_tables.sql
+
+Looks at planner statistics, which `vacuum_needed_tables.sql` covers only partly. One row per table with a problem, ordered by the `durum` label, then by size, with an `ANALYZE` command:
+
+| `durum` | Meaning |
+|---|---|
+| `1-partitioned: ...` | A partitioned table without statistics of its own. Autovacuum analyzes the partitions but **never the partitioned table itself**, so queries over the whole table can be planned badly. Run `ANALYZE` on it manually, e.g. after large loads |
+| `2-hiç analiz edilmemiş (veri var)` | Has rows, has never been analyzed |
+| `3-satır var ama kolon istatistiği yok` | Has a row count, but no column statistics |
+| `4-bazı kolonların istatistiği eksik` | Some columns have no statistics. Columns with statistics turned off (`SET STATISTICS 0`) do not count |
+| `5-eskimiş (autovacuum analyze eşiği aşıldı)` | Rows changed since the last analyze exceed autovacuum's analyze threshold (`threshold + scale_factor × reltuples`, with per-table settings) |
+| `6-hiç analiz edilmemiş (boş tablo, önemsiz)` | Never analyzed, but empty |
+| `7-zaman bilgisi yok ama istatistik mevcut ...` | Statistics exist, but the analyze timestamps are gone, usually after a restart or a statistics reset |
+
+Notes:
+
+- Requires PostgreSQL 14 or later. Before 14, a never-analyzed table has `reltuples = 0` instead of `-1`, so label 2 never appears.
+- `pg_stats` only shows columns the current user may read, so run the script as the table owner or a superuser. Otherwise columns look as if they had no statistics.
+
+### xid_wraparound_check.sql
+
+Two result sets.
+
+**Per database:** transaction ID age and multixact age, each as a percentage of two limits:
+
+- **`autovacuum_freeze_max_age` / `autovacuum_multixact_freeze_max_age`** (default 200 million / 400 million). At 100%, autovacuum starts an aggressive anti-wraparound vacuum, even where autovacuum is disabled. Values well above 100% mean that vacuum cannot keep up or is blocked.
+- **The wraparound limit of 2^31.** Near it, PostgreSQL stops accepting new transactions until the database is vacuumed.
+
+**Per table:** the 50 oldest tables and materialized views across all schemas, system catalogs included. Each row shows:
+
+- **Ages:** the table's own age and its TOAST table's age, the larger of the two as `effective_xid_age`, the multixact age, the size and the last vacuum.
+- **TOAST:** TOAST tables are shown next to their parent table instead of as separate `pg_toast_NNN` rows. A vacuum of the parent also vacuums its TOAST table.
+- **Temporary tables** are included and marked `temporary`. Neither autovacuum nor `VACUUM` from another session can freeze them. A temporary table of a long-lived or forgotten session can therefore keep the database's age growing; in the test it stayed the oldest table after everything else was frozen. The fix is to end that session.
+
+Per-table overrides of `autovacuum_freeze_max_age` are not taken into account in the percentages.
+
+### table_statistics_query.sql
+
+Everything `pg_stat_user_tables` and the size functions say about specific tables, for a closer look at tables found by the scripts above:
+
+- sizes of the table, indexes and TOAST, and the index count,
+- live and dead tuples, and bytes per row,
+- sequential and index scans with their last time,
+- inserts, updates, deletes and the HOT update ratio,
+- rows changed since the last analyze, vacuum and analyze times and counts,
+- the table's own settings (`reloptions`).
+
+Replace `'table_a', 'table_b'` in the `WHERE` clause with the table names. Requires PostgreSQL 16 or later (`last_seq_scan`, `last_idx_scan`). The filter matches the table name in every schema.
+
+---
+
 ## Azure Query Store: last_7_days_performance.sql
 
 ### Prerequisites
@@ -204,5 +273,7 @@ Notes:
 - **Privilege report:** inherited memberships, `WITH INHERIT FALSE` and `NOINHERIT` roles, column grants, foreign tables, sequences, default privileges and predefined roles.
 - **Grant template:** run as a superuser and as a non-superuser, Azure-like admin.
 - **Read-only login:** run as a superuser and as a non-superuser admin, run twice, password set with `\password`. Login checked over a password-authenticated (`scram-sha-256`) connection, with the right and a wrong password. Reads, writes and DDL tried, and the server log compared for both password methods.
+
+- **Vacuum, analyze and wraparound scripts:** tables with autovacuum disabled, a never-analyzed table, a partitioned table whose partitions alone were analyzed, a column with `SET STATISTICS 0`, and tables changed past the default and a per-table analyze threshold. Also a TOAST table and a temporary table held open by another session. The old and new versions were compared on the same data.
 
 `last_7_days_performance.sql` was only run against a table that mimics `qs_view`.

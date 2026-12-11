@@ -11,10 +11,18 @@ WITH t AS (
            (SELECT count(DISTINCT ps.attname) FROM pg_stats ps
              WHERE ps.schemaname = n.nspname AND ps.tablename = c.relname)          AS stats_cols,
            (SELECT count(*) FROM pg_attribute a
-             WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped)      AS total_cols
+             WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+               AND (a.attstattarget IS NULL OR a.attstattarget <> 0))              AS total_cols,
+           COALESCE(o.analyze_threshold, current_setting('autovacuum_analyze_threshold')::numeric)       AS analyze_threshold,
+           COALESCE(o.analyze_scale_factor, current_setting('autovacuum_analyze_scale_factor')::numeric) AS analyze_scale_factor
     FROM pg_class c
     JOIN pg_namespace n ON n.oid = c.relnamespace
     LEFT JOIN pg_stat_user_tables s ON s.relid = c.oid
+    LEFT JOIN LATERAL (
+        SELECT (max(option_value) FILTER (WHERE option_name = 'autovacuum_analyze_threshold'))::numeric    AS analyze_threshold,
+               (max(option_value) FILTER (WHERE option_name = 'autovacuum_analyze_scale_factor'))::numeric AS analyze_scale_factor
+          FROM pg_options_to_table(c.reloptions)
+    ) o ON true
     WHERE c.relkind IN ('r', 'p', 'm')
       AND n.nspname NOT IN ('pg_catalog', 'information_schema')
       AND n.nspname NOT LIKE 'pg\_%'
@@ -31,9 +39,8 @@ d AS (
                   THEN '3-satır var ama kolon istatistiği yok'
              WHEN stats_cols < total_cols AND reltuples > 0
                   THEN '4-bazı kolonların istatistiği eksik'
-             WHEN n_mod_since_analyze >= current_setting('autovacuum_analyze_threshold')::int
-                  AND n_mod_since_analyze > 0.2 * greatest(reltuples, n_live_tup)
-                  THEN '5-eskimiş (son analizden beri %20+ değişiklik)'
+             WHEN n_mod_since_analyze > analyze_threshold + analyze_scale_factor * greatest(reltuples, 0)
+                  THEN '5-eskimiş (autovacuum analyze eşiği aşıldı)'
              WHEN reltuples = -1
                   THEN '6-hiç analiz edilmemiş (boş tablo, önemsiz)'
              WHEN last_analyze IS NULL AND last_autoanalyze IS NULL
