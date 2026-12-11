@@ -15,8 +15,11 @@ The scripts carry no comments; this file explains what they do, how to run them 
 | [tuning/finding_non_analyze_tables.sql](tuning/finding_non_analyze_tables.sql) | Tables with missing, partial or stale planner statistics |
 | [tuning/xid_wraparound_check.sql](tuning/xid_wraparound_check.sql) | Transaction ID and multixact age per database, and the tables that hold it back |
 | [tuning/table_statistics_query.sql](tuning/table_statistics_query.sql) | Full statistics profile of the tables you name |
+| [tuning/table_sizes.sql](tuning/table_sizes.sql) | Largest tables with table, index and TOAST sizes, row estimates and dead rows |
+| [tuning/unused_indexes.sql](tuning/unused_indexes.sql) | Indexes that are never scanned, with a drop command; can also list every index with its usage |
 | [tuning/finding_duplicate_indexes.sql](tuning/finding_duplicate_indexes.sql) | Exact duplicate indexes, which copy to keep and a drop command for the rest |
 | [tuning/index_building_process_query.sql](tuning/index_building_process_query.sql) | Progress of running `CREATE INDEX` / `REINDEX` commands and what they wait on |
+| [tuning/pg_stat_statements_top.sql](tuning/pg_stat_statements_top.sql) | Most expensive queries since the last `pg_stat_statements` reset, with a cost profile |
 
 The other files in this folder are not documented here yet.
 
@@ -156,7 +159,7 @@ Cluster and database rows cover the whole server. Schema, object, column and def
 
 ---
 
-## Vacuum, analyze and wraparound
+## Tables: size, vacuum, analyze and wraparound
 
 `general_dbcheck.sql` shows the top 5 tables by dead tuples and the top 3 databases by age, enough to notice a problem. The scripts below are the drill-down: why, which table, and what to run. All of them work on the database you are connected to, except the database-level part of `xid_wraparound_check.sql`, which covers the whole server.
 
@@ -219,11 +222,47 @@ Everything `pg_stat_user_tables` and the size functions say about specific table
 
 Replace `'table_a', 'table_b'` in the `WHERE` clause with the table names. Requires PostgreSQL 16 or later (`last_seq_scan`, `last_idx_scan`). The filter matches the table name in every schema.
 
+### table_sizes.sql
+
+The largest tables of the current database, for a quick look at where the space goes. Settings: `schema_name` (`NULL` for all) and `top_n` (`50`).
+
+- **Partitioned tables** are shown once, with the sum of their partitions and the partition count. Partitions are not listed separately.
+- **Materialized views** are included; temporary tables and system schemas are not.
+- **Sizes:** `table_size` (data, free space map and visibility map) + `index_size` + `toast_size` = `total_size`.
+- **`est_rows`** is the planner's estimate (`reltuples`), updated by `ANALYZE` and `VACUUM`. It survives a statistics reset. `NULL` means the table, or one of its partitions, has never been analyzed or vacuumed.
+- **`dead_rows`, `dead_pct`** come from the statistics counters, which a statistics reset sets back to zero. For what to do about dead rows, use `vacuum_needed_tables.sql`.
+- **`last_analyzed`** is the later of the manual and the automatic analyze. For a partitioned table it is the oldest partition's.
+
 ---
 
 ## Indexes
 
-### finding_duplicate_indexes.sql
+### unused_indexes.sql
+
+Indexes the planner has not used since the statistics were last reset. Every index slows down writes and takes space, so an index that is never read is pure cost. Settings:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `max_scans` | `0` | List indexes with at most this many scans. `NULL` lists every index, which turns the script into a usage report and an index map with definitions |
+| `only_droppable` | `true` | Hide indexes that must not simply be dropped (see `protected_by`). Set to `false` to see them too |
+| `schema_name` | `NULL` (all) | Limit to one schema |
+
+| Column | Meaning |
+|---|---|
+| `scans`, `last_scan` | Index scans since the last statistics reset. `last_scan` needs PostgreSQL 16 or later and is empty before that |
+| `index_size`, `partitions` | For an index on a partitioned table: the sum over all partitions, and the number of partitions |
+| `table_writes` | Rows inserted, updated and deleted in the table over the same period: the cost the index adds |
+| `status` | `INVALID`: a `CREATE INDEX CONCURRENTLY` or `REINDEX CONCURRENTLY` that failed. It is never used for reads but is still updated on every write. Drop it and build it again if it is needed |
+| `protected_by` | `primary key`, `constraint` (UNIQUE, EXCLUDE, or the target of a foreign key), `replica identity` or `unique`. These enforce rules or are needed for logical replication even when no query reads them, so no drop is suggested |
+| `suggested_drop` | `DROP INDEX CONCURRENTLY`, or plain `DROP INDEX` for an index on a partitioned table, which takes a lock |
+| `stats_reset`, `server_started` | How long the counters have been collecting. Empty `stats_reset` means never reset |
+
+Before you drop anything:
+
+- **Is the counting period long enough?** If the statistics were reset last week, an index used by a month-end report will look unused. Counters survive a normal restart but are lost after a crash or an immediate shutdown.
+- **Read replicas:** counters are per server. An index unused on the primary can be the one a read replica depends on; check there too.
+- **Partitioned tables:** the scans of all partitions are added up to judge the parent index. A partition index attached to a parent index cannot be dropped on its own, so it is never listed separately.
+
 
 Finds indexes that are exact copies of another index on the same table, run in the current database. Two indexes count as duplicates only when all of these match: access method, columns in order, `INCLUDE` columns, operator classes, collations, sort options (`DESC`, `NULLS FIRST`), index expressions and the partial-index predicate. An index on `(a)` and one on `(a, b)` are not duplicates here, even though the second can often serve the first's queries; judge those by hand.
 
@@ -265,6 +304,28 @@ Progress of running `CREATE INDEX` and `REINDEX` commands, from `pg_stat_progres
 | `locker_state`, `locker_xact_age`, `locker_query` | That transaction's state, age and last query. A long `idle in transaction` session here holds the whole build |
 
 The "sorting live tuples" phase has no counter, so `phase_pct` stays at 0 until sorting ends.
+
+---
+
+## pg_stat_statements_top.sql
+
+The most expensive queries since `pg_stat_statements` was last reset, one row per database, user and query. It uses the same columns and profile rules as [querystore_top_queries.sql](#querystore_top_queriessql), so results from a self-hosted server and from Azure read the same way.
+
+Requirements:
+
+- PostgreSQL 14 or later.
+- `pg_stat_statements` in `shared_preload_libraries`, and `CREATE EXTENSION pg_stat_statements` in the database you run the script in. The view shows the queries of all databases, wherever the extension is created.
+- `track_io_timing = on`; without it `io_pct` stays 0 and queries that read blocks get the `no I/O timing` profile.
+- `pg_read_all_stats` (or `pg_monitor`) to see other users' query text.
+
+Settings: `database_name` (`NULL` for all) and `top_n` (`50`).
+
+Differences from the Query Store version:
+
+- **There is no time window.** The counters add up from `counting_since` (the last full reset of `pg_stat_statements`) until now, and the per-hour columns use that period. To measure a specific period, run `SELECT pg_stat_statements_reset();` at its start and the script at its end.
+- **`evicted_entries` > 0** means `pg_stat_statements.max` was reached and less-used queries were dropped. Totals and percentages are then incomplete; raise `pg_stat_statements.max` if this keeps growing.
+- **Extra columns:** `stddev_ms` (a high value next to a low average means the query is usually fast but sometimes very slow), `avg_plan_ms` (filled only with `pg_stat_statements.track_planning = on`), `hit_pct` (share of blocks found in shared buffers) and `wal_mb` (WAL written by the query).
+- **I/O time** is read from `blk_read_time` / `blk_write_time`, which PostgreSQL 17 renamed to `shared_blk_read_time` / `shared_blk_write_time`. The script reads whichever exists, so the same file works on every version from 14 on.
 
 ---
 
@@ -389,6 +450,7 @@ Measures the effect of a change on specific queries, against the rest of the wor
 
 - **Vacuum, analyze and wraparound scripts:** tables with autovacuum disabled, a never-analyzed table, a partitioned table whose partitions alone were analyzed, a column with `SET STATISTICS 0`, and tables changed past the default and a per-table analyze threshold. Also a TOAST table and a temporary table held open by another session. The old and new versions were compared on the same data.
 - **Duplicate indexes:** on PostgreSQL 14.x and 17.x, copies of plain, primary key, unique, expression, partial, partitioned and replica identity indexes, unique constraints, a foreign key target and a deferrable constraint. Also indexes that differ only in operator class, sort order, `INCLUDE` columns, access method or `NULLS NOT DISTINCT`. Every suggested `DROP` was run, and afterwards only the `MANUAL` row was left. A newer copy with more scans was kept over an older unused one.
+- **Unused indexes, table sizes, pg_stat_statements:** on PostgreSQL 14.x and 17.x, with unused plain and partitioned indexes, a used unique index, a replica identity index, an invalid index left by a failed `CREATE UNIQUE INDEX CONCURRENTLY`, a materialized view, and a statistics reset. Every suggested `DROP` was run. `pg_stat_statements_top.sql` got one query per profile, including a disk-reading sort (I/O-bound on both versions, which checks the PostgreSQL 17 column rename) and a query run with `track_io_timing` off.
 - **Index build progress:** sampled every second while a `CREATE INDEX CONCURRENTLY` on 6 million rows first waited on an open writing transaction and then ran through its build and validation phases.
 
 The Query Store scripts were run against a table that mimics `qs_view`, not on Azure. `querystore_top_queries.sql` and `compare_between_two_timeline_with_query_ids.sql` were checked on 24 hours of mock data with one query per profile, a system query and a second database. Every total, rate and percentage matched the values computed by hand. The totals also matched the three scripts it replaces: `approx_cpu_calc.sql`, `cpu_disk_check.sql` and `cpu_check_with_tsi.sql`.
