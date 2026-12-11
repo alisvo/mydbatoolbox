@@ -15,6 +15,8 @@ The scripts carry no comments; this file explains what they do, how to run them 
 | [tuning/finding_non_analyze_tables.sql](tuning/finding_non_analyze_tables.sql) | Tables with missing, partial or stale planner statistics |
 | [tuning/xid_wraparound_check.sql](tuning/xid_wraparound_check.sql) | Transaction ID and multixact age per database, and the tables that hold it back |
 | [tuning/table_statistics_query.sql](tuning/table_statistics_query.sql) | Full statistics profile of the tables you name |
+| [tuning/finding_duplicate_indexes.sql](tuning/finding_duplicate_indexes.sql) | Exact duplicate indexes, which copy to keep and a drop command for the rest |
+| [tuning/index_building_process_query.sql](tuning/index_building_process_query.sql) | Progress of running `CREATE INDEX` / `REINDEX` commands and what they wait on |
 
 The other files in this folder are not documented here yet.
 
@@ -219,6 +221,53 @@ Replace `'table_a', 'table_b'` in the `WHERE` clause with the table names. Requi
 
 ---
 
+## Indexes
+
+### finding_duplicate_indexes.sql
+
+Finds indexes that are exact copies of another index on the same table, run in the current database. Two indexes count as duplicates only when all of these match: access method, columns in order, `INCLUDE` columns, operator classes, collations, sort options (`DESC`, `NULLS FIRST`), index expressions and the partial-index predicate. An index on `(a)` and one on `(a, b)` are not duplicates here, even though the second can often serve the first's queries; judge those by hand.
+
+For every group of copies one index is kept. The keeper is chosen in this order:
+
+1. primary key,
+2. an index used by a constraint (UNIQUE, EXCLUDE) or referenced by a foreign key,
+3. a partition index attached to an index on the partitioned parent,
+4. the replica identity index,
+5. a unique index,
+6. the most scanned (`idx_scan`), then the largest, then the oldest.
+
+Every other copy is listed with a `suggested_drop` command, except in these cases:
+
+- **Never listed:** primary keys, the replica identity index and partition indexes attached to a parent index. Dropping those either fails or changes behavior.
+- **Unique copies:** listed only when the keeper is also unique, with the same `DEFERRABLE` setting and the same `NULLS NOT DISTINCT` setting. A plain index next to a unique one is always listed.
+- **`MANUAL`:** the copy belongs to a constraint (for example two `UNIQUE` constraints on the same column). Drop the constraint with `ALTER TABLE ... DROP CONSTRAINT` instead.
+- **Index on a partitioned table:** suggested as `DROP INDEX` without `CONCURRENTLY`, which PostgreSQL does not support there. It takes a lock on the table and all partitions.
+
+Before you drop anything:
+
+- `idx_scan` counts scans on this server only, since the last statistics reset. Copies with zero scans here may still be used on a read replica; check there too.
+- Temporary tables are skipped.
+- `NULLS NOT DISTINCT` (PostgreSQL 15+) is read in a way that also works on older versions, so the same script runs on 14 and on 17.
+
+### index_building_process_query.sql
+
+Progress of running `CREATE INDEX` and `REINDEX` commands, from `pg_stat_progress_create_index`. One row per command:
+
+| Column | Meaning |
+|---|---|
+| `phase` | Current step. `CONCURRENTLY` builds go through several waits and two table scans |
+| `phase_pct` | Progress of the current phase, not of the whole command. Based on blocks when the phase counts blocks, otherwise on tuples |
+| `blocks_*`, `tuples_*` | The raw counters behind `phase_pct` |
+| `partitions` | `done/total` when building on a partitioned table |
+| `elapsed` | Time since the command started |
+| `wait_event_type`, `wait_event` | What the build is waiting on right now |
+| `lockers_*`, `current_locker_pid` | During the "waiting for ..." phases: how many transactions must finish, and which one it is waiting on now |
+| `locker_state`, `locker_xact_age`, `locker_query` | That transaction's state, age and last query. A long `idle in transaction` session here holds the whole build |
+
+The "sorting live tuples" phase has no counter, so `phase_pct` stays at 0 until sorting ends.
+
+---
+
 ## Azure Query Store
 
 Three scripts read Query Store on Azure Database for PostgreSQL Flexible Server:
@@ -339,5 +388,7 @@ Measures the effect of a change on specific queries, against the rest of the wor
 - **Read-only login:** run as a superuser and as a non-superuser admin, run twice, password set with `\password`. Login checked over a password-authenticated (`scram-sha-256`) connection, with the right and a wrong password. Reads, writes and DDL tried, and the server log compared for both password methods.
 
 - **Vacuum, analyze and wraparound scripts:** tables with autovacuum disabled, a never-analyzed table, a partitioned table whose partitions alone were analyzed, a column with `SET STATISTICS 0`, and tables changed past the default and a per-table analyze threshold. Also a TOAST table and a temporary table held open by another session. The old and new versions were compared on the same data.
+- **Duplicate indexes:** on PostgreSQL 14.x and 17.x, copies of plain, primary key, unique, expression, partial, partitioned and replica identity indexes, unique constraints, a foreign key target and a deferrable constraint. Also indexes that differ only in operator class, sort order, `INCLUDE` columns, access method or `NULLS NOT DISTINCT`. Every suggested `DROP` was run, and afterwards only the `MANUAL` row was left. A newer copy with more scans was kept over an older unused one.
+- **Index build progress:** sampled every second while a `CREATE INDEX CONCURRENTLY` on 6 million rows first waited on an open writing transaction and then ran through its build and validation phases.
 
 The Query Store scripts were run against a table that mimics `qs_view`, not on Azure. `querystore_top_queries.sql` and `compare_between_two_timeline_with_query_ids.sql` were checked on 24 hours of mock data with one query per profile, a system query and a second database. Every total, rate and percentage matched the values computed by hand. The totals also matched the three scripts it replaces: `approx_cpu_calc.sql`, `cpu_disk_check.sql` and `cpu_check_with_tsi.sql`.
