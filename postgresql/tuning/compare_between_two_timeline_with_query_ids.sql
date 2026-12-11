@@ -1,20 +1,3 @@
--- 6768945005058160394
-
--- =====================================================================
--- Azure PostgreSQL Flexible Server - Query Store
--- Impact of specific query_id(s) vs. the rest of the workload
--- P1 = [earliest .. Fri 25 Sep 2026 10:15 TRT]   P2 = [Fri 10:15 TRT .. now]
---
--- RUN WHILE CONNECTED TO THE  azure_sys  DATABASE.
--- =====================================================================
-
-
--- ---------------------------------------------------------------------
--- STEP 1: Find the query_id(s) of your query.
---   If you REWROTE the SQL, it gets a NEW query_id, so include both the
---   old and the new id in step 2. If you only added an index or changed
---   settings, the query_id stays the same and you may see a new plan_id.
--- ---------------------------------------------------------------------
 SELECT
     query_id,
     plan_id,
@@ -24,21 +7,14 @@ SELECT
     round((sum(total_time) / NULLIF(sum(calls), 0))::numeric, 2)    AS avg_ms,
     left(max(query_sql_text), 150)                                  AS query_text
 FROM query_store.qs_view
-WHERE query_sql_text ILIKE '%your_table_or_keyword%'     -- <== change this
+WHERE query_sql_text ILIKE '%your_table_or_keyword%'
 GROUP BY query_id, plan_id
 ORDER BY query_id, first_seen_trt;
 
-
--- ---------------------------------------------------------------------
--- STEP 2: Target query(ies) vs. rest of workload, per period.
---   "rate" metrics  -> per hour (the windows have different lengths)
---                      plus the target's share of the server total
---   "per call"      -> cost of ONE execution; independent of traffic volume,
---                      so this is the cleanest evidence of the optimization
--- ---------------------------------------------------------------------
 WITH params AS (
-    SELECT timestamptz '2026-09-25 10:15:00+03'           AS cutoff,      -- Fri 10:15 TRT = 07:15 UTC
-           ARRAY[6768945005058160394]::bigint[] AS target_ids   -- <== your query_id(s)
+    SELECT timestamptz '2026-09-25 10:15:00+03'   AS cutoff,
+           ARRAY[6768945005058160394]::bigint[]   AS target_ids,
+           true                                   AS include_system_queries
 ),
 bounds AS (
     SELECT (extract(epoch FROM p.cutoff - min(qs.start_time)) / 3600)::numeric AS h1,
@@ -61,10 +37,10 @@ agg AS (
         sum(qs.temp_blks_read + qs.temp_blks_written)::numeric     AS temp
     FROM query_store.qs_view qs
     CROSS JOIN params p
-    -- WHERE qs.is_system_query = false     -- uncomment to exclude background/system queries
+    WHERE p.include_system_queries OR qs.is_system_query IS FALSE
     GROUP BY 1, 2
 ),
-m AS (   -- guarantee all 4 combinations exist, even if a query_id only ran in one period
+m AS (
     SELECT g.period, g.tgt,
            CASE g.period WHEN 1 THEN b.h1 ELSE b.h2 END AS hrs,
            coalesce(a.calls, 0)    AS calls,
@@ -94,7 +70,6 @@ JOIN m o1 ON o1.period = 1 AND NOT o1.tgt
 JOIN m t2 ON t2.period = 2 AND t2.tgt
 JOIN m o2 ON o2.period = 2 AND NOT o2.tgt
 CROSS JOIN LATERAL (VALUES
-    -- ord, kind,      metric,                          target P1,              rest P1,                target P2,              rest P2
     ( 1, 'rate',     'Executions / hour',               t1.calls,               o1.calls,               t2.calls,               o2.calls),
     ( 2, 'rate',     'DB time (sec / hour)',            t1.total_ms / 1000,     o1.total_ms / 1000,     t2.total_ms / 1000,     o2.total_ms / 1000),
     ( 3, 'rate',     'Est. CPU time (sec / hour)',      (t1.total_ms - t1.io_ms) / 1000, (o1.total_ms - o1.io_ms) / 1000,
