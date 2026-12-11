@@ -8,7 +8,9 @@ The scripts carry no comments; this file explains what they do, how to run them 
 | [operations/grant_default_privileges.sql](operations/grant_default_privileges.sql) | Creates a read/write role for an application, including privileges on tables created later |
 | [operations/create_read_only_azure_pg_flexible.sql](operations/create_read_only_azure_pg_flexible.sql) | Creates a login that can read every table in every database of the server |
 | [misc/check_all_privs_of_user.sql](misc/check_all_privs_of_user.sql) | Lists every privilege a role has, directly or through other roles |
+| [tuning/querystore_top_queries.sql](tuning/querystore_top_queries.sql) | Most expensive queries of a time window from Azure Query Store, with a cost profile |
 | [tuning/last_7_days_performance.sql](tuning/last_7_days_performance.sql) | Daily workload summary from Azure Query Store |
+| [tuning/compare_between_two_timeline_with_query_ids.sql](tuning/compare_between_two_timeline_with_query_ids.sql) | Before/after comparison of specific queries against the rest of the workload, from Azure Query Store |
 | [tuning/vacuum_needed_tables.sql](tuning/vacuum_needed_tables.sql) | Tables that need VACUUM and/or ANALYZE, with the reason and a ready command |
 | [tuning/finding_non_analyze_tables.sql](tuning/finding_non_analyze_tables.sql) | Tables with missing, partial or stale planner statistics |
 | [tuning/xid_wraparound_check.sql](tuning/xid_wraparound_check.sql) | Transaction ID and multixact age per database, and the tables that hold it back |
@@ -217,7 +219,17 @@ Replace `'table_a', 'table_b'` in the `WHERE` clause with the table names. Requi
 
 ---
 
-## Azure Query Store: last_7_days_performance.sql
+## Azure Query Store
+
+Three scripts read Query Store on Azure Database for PostgreSQL Flexible Server:
+
+| Script | Question it answers |
+|---|---|
+| `querystore_top_queries.sql` | Which queries cost the most in a time window, and why? |
+| `last_7_days_performance.sql` | How did the whole workload develop day by day? |
+| `compare_between_two_timeline_with_query_ids.sql` | Did a change (new index, rewritten query) help, and how much? |
+
+All three must run in the **`azure_sys`** database; `query_store.qs_view` does not exist anywhere else. In Query Store, `total_time` is the **elapsed execution time**, including lock and I/O waits. It is not CPU time. Where the scripts show a CPU estimate, it is `total_time − I/O time`, which still includes lock waits.
 
 ### Prerequisites
 
@@ -237,13 +249,47 @@ az postgres flexible-server parameter set -g <resource-group> -s <server> -n tra
 
 Query Store keeps its data in the **`azure_sys`** database, by default for 7 days (`pg_qs.retention_period_in_days`).
 
-### Running it
-
-Connect to `azure_sys`. `query_store.qs_view` does not exist in any other database.
-
 ```bash
-psql "host=<server>.postgres.database.azure.com dbname=azure_sys user=<admin>" -f tuning/last_7_days_performance.sql
+psql "host=<server>.postgres.database.azure.com dbname=azure_sys user=<admin>" -f tuning/<script>.sql
 ```
+
+### querystore_top_queries.sql
+
+The most expensive queries of a time window, one row per database, user and query. Settings in the `params` block at the top:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `from_ts`, `to_ts` | last 24 hours | Window; a Query Store interval counts when it **starts** inside it. For a fixed range write e.g. `timestamptz '2026-07-24 09:00+03'` |
+| `display_tz` | `Europe/Istanbul` | Time zone of `first_seen` / `last_seen`; Query Store stores UTC |
+| `database_name` | `NULL` (all) | Limit to one database; the workload share is then computed within that database |
+| `top_n` | `50` | Number of rows |
+
+Columns:
+
+| Column | Meaning |
+|---|---|
+| `profile` | What dominates the query's cost; see below |
+| `calls`, `calls_per_hour` | Executions, total and per hour of the window |
+| `total_sec`, `sec_per_hour`, `pct_of_workload` | Elapsed time, total, per hour, and as a share of all non-system queries in the window |
+| `avg_ms`, `max_ms` | Average and worst single execution |
+| `io_pct`, `est_cpu_sec` | Share of block I/O time, and elapsed time minus I/O time |
+| `rows_per_call`, `buffer_kb_per_call`, `disk_read_kb_per_call`, `temp_mb_per_call` | Work per execution: rows returned, buffers touched, blocks read from outside shared buffers, temporary files |
+| `plan_count`, `plan_ids` | More than one plan means the plan changed in the window |
+| `first_seen`, `last_seen`, `query_text` | When the query ran in the window, and its text |
+
+`profile` is decided in this order:
+
+| Profile | Rule | Usually means |
+|---|---|---|
+| `no I/O timing (track_io_timing off?)` | Blocks were read, but no I/O time was recorded | Turn `track_io_timing` on; until then the other profiles cannot be trusted |
+| `I/O-bound` | More than 50% of the time is block I/O | Missing index or too little cache |
+| `chatty (many short calls, N+1?)` | 5,000+ calls per hour, under 20 ms each | An application loop that should be one query |
+| `heavy single run` | Over 1 second per call | Reports and batch jobs; look at the plan |
+| `CPU-bound` | Everything else | Computation, sorting, functions, or lock waits |
+
+Calls and time per hour come from the real length of the window, so changing the window needs no other edit.
+
+### last_7_days_performance.sql
 
 One row per day for the last 7 days, system queries excluded:
 
@@ -261,7 +307,25 @@ Notes:
 
 - All databases of the server are summed together; the view's `db_id` column holds the database oid if you need to split them.
 - With the default 7-day retention, the oldest day is partial.
-- The query was checked against a table with the same columns, not against a real Azure server. PostgreSQL 17 renamed `blk_read_time` to `shared_blk_read_time` in `pg_stat_statements`. If `qs_view` follows that on PostgreSQL 17, the two `blk_*_time` columns must be renamed in the query.
+### compare_between_two_timeline_with_query_ids.sql
+
+Measures the effect of a change on specific queries, against the rest of the workload. It has two statements:
+
+1. **Find the `query_id`s.** Put a keyword of the query (a table name, say) into the `ILIKE` pattern. Every `query_id` and `plan_id` with the query's first and last appearance is listed. A query you **rewrote** gets a new `query_id`, so take the old and the new one. An index or a setting change keeps the `query_id` and usually shows up as a new `plan_id`.
+2. **Compare.** In `params`, set:
+   - `cutoff`: the moment of the change,
+   - `target_ids`: the `query_id`s from step 1,
+   - `include_system_queries`: whether background queries count in "rest" (default `true`).
+
+   P1 runs from the oldest Query Store data to `cutoff`, P2 from `cutoff` to the newest. Two kinds of metrics:
+   - **Rate metrics** (per hour) make the two periods comparable even when they differ in length. The target's share of the server total shows how much room it takes.
+   - **Per-call metrics** do not depend on how busy the system was. A drop in the target's per-call time while "rest" stays flat is the cleanest evidence that the change worked.
+
+### Notes on all three
+
+- `last_7_days_performance.sql` sums all databases; filter on `db_id` (a database oid) if you need to split them. `querystore_top_queries.sql` has the `database_name` setting for that.
+- With the default 7-day retention, the oldest day is partial.
+- The queries were checked against a table with the same columns as `qs_view`, not against a real Azure server. PostgreSQL 17 renamed `blk_read_time` to `shared_blk_read_time` in `pg_stat_statements`. If `qs_view` follows that on PostgreSQL 17, the `blk_*_time` columns must be renamed in the queries.
 
 ---
 
@@ -276,4 +340,4 @@ Notes:
 
 - **Vacuum, analyze and wraparound scripts:** tables with autovacuum disabled, a never-analyzed table, a partitioned table whose partitions alone were analyzed, a column with `SET STATISTICS 0`, and tables changed past the default and a per-table analyze threshold. Also a TOAST table and a temporary table held open by another session. The old and new versions were compared on the same data.
 
-`last_7_days_performance.sql` was only run against a table that mimics `qs_view`.
+The Query Store scripts were run against a table that mimics `qs_view`, not on Azure. `querystore_top_queries.sql` and `compare_between_two_timeline_with_query_ids.sql` were checked on 24 hours of mock data with one query per profile, a system query and a second database. Every total, rate and percentage matched the values computed by hand. The totals also matched the three scripts it replaces: `approx_cpu_calc.sql`, `cpu_disk_check.sql` and `cpu_check_with_tsi.sql`.
