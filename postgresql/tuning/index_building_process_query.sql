@@ -1,10 +1,24 @@
-
-SELECT p.pid, p.datname,
+SELECT p.pid,
+       p.datname,
        p.relid::regclass       AS table_name,
        p.index_relid::regclass AS index_name,
-       p.command, p.phase,
-       round(100.0 * p.blocks_done / nullif(p.blocks_total, 0), 1) AS pct,
-       p.lockers_done, p.lockers_total, p.current_locker_pid,
-       a.query AS waiting_for
+       p.command,
+       p.phase,
+       COALESCE(round(100.0 * p.blocks_done / nullif(p.blocks_total, 0), 1),
+                round(100.0 * p.tuples_done / nullif(p.tuples_total, 0), 1)) AS phase_pct,
+       p.blocks_done, p.blocks_total,
+       p.tuples_done, p.tuples_total,
+       CASE WHEN p.partitions_total > 0
+            THEN p.partitions_done || '/' || p.partitions_total END AS partitions,
+       date_trunc('second', now() - b.query_start) AS elapsed,
+       b.wait_event_type,
+       b.wait_event,
+       p.lockers_done, p.lockers_total,
+       p.current_locker_pid,
+       l.state AS locker_state,
+       date_trunc('second', now() - l.xact_start) AS locker_xact_age,
+       l.query AS locker_query
 FROM pg_stat_progress_create_index p
-LEFT JOIN pg_stat_activity a ON a.pid = p.current_locker_pid;
+LEFT JOIN pg_stat_activity b ON b.pid = p.pid
+LEFT JOIN pg_stat_activity l ON l.pid = NULLIF(p.current_locker_pid, 0)
+ORDER BY p.pid;
