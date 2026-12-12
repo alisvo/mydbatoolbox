@@ -20,6 +20,8 @@ The scripts carry no comments; this file explains what they do, how to run them 
 | [tuning/finding_duplicate_indexes.sql](tuning/finding_duplicate_indexes.sql) | Exact duplicate indexes, which copy to keep and a drop command for the rest |
 | [tuning/index_building_process_query.sql](tuning/index_building_process_query.sql) | Progress of running `CREATE INDEX` / `REINDEX` commands and what they wait on |
 | [tuning/pg_stat_statements_top.sql](tuning/pg_stat_statements_top.sql) | Most expensive queries since the last `pg_stat_statements` reset, with a cost profile |
+| [streaming_replication/replica_check.sql](streaming_replication/replica_check.sql) | Health of every replication connection and replication slot, with a status per row |
+| [streaming_replication/failover_status_check.sql](streaming_replication/failover_status_check.sql) | A node's role, timeline and promote time, and whether replication in the new direction is ready after a switchover |
 
 The other files in this folder are not documented here yet.
 
@@ -329,6 +331,134 @@ Differences from the Query Store version:
 
 ---
 
+## Streaming replication
+
+`general_dbcheck.sql` shows replication lag and slots in two short sections. The two scripts below go further. Both run on a primary or on a standby.
+
+### replica_check.sql
+
+One row per connection in `pg_stat_replication`, plus one row per inactive replication slot, sorted with the worst status first. Run it on the primary, or on a standby that has cascaded standbys.
+
+| Column | Meaning |
+|---|---|
+| `connection_type` | `synchronous standby`, `standby (potential sync)`, `asynchronous standby`, `logical replication`, `base backup`, `WAL receiver (no replay)`, or `inactive physical/logical slot` |
+| `sent_behind` | WAL this server has and has not sent yet |
+| `replay_behind` | WAL the standby has not applied yet: the most reliable lag figure |
+| `retained_wal` | WAL kept on this server for the connection's slot |
+| `write_lag`, `flush_lag`, `replay_lag` | Time lag. Empty while there is no write traffic; that is normal |
+| `last_reply_age` | Time since the standby last reported back |
+| `status` | `OK`, `WARNING`, `CRITICAL` or `UNKNOWN`, with the reason |
+
+**WAL receivers (no replay)** stream WAL but never apply it: `pg_receivewal`, and on Azure Flexible Server an internal Azure connection that is not a replica. They are recognized by a missing `replay_lsn` and judged only by `sent_behind`.
+
+Settings in `params`:
+
+| Setting | Default | Status when exceeded |
+|---|---|---|
+| `max_reply_age` | 60 seconds | `CRITICAL`: the standby stopped reporting (`wal_receiver_status_interval` is 10 seconds by default) |
+| `max_replay_lag` | 5 minutes | `WARNING` |
+| `max_behind_bytes` | 1 GB | `WARNING` |
+
+Other statuses:
+
+- **`UNKNOWN`:** the user lacks `pg_read_all_stats`, so PostgreSQL hides every detail. Without this check such rows would look healthy.
+- **`WARNING: startup / catchup`:** the standby is connected but has not caught up yet.
+- **Inactive slots:** a standby that went away leaves its slot behind. The row shows how much WAL the slot keeps on disk. That WAL is never removed until the standby comes back or the slot is dropped, so it can fill the disk. `CRITICAL` when the slot has lost WAL (the standby must be rebuilt) or is about to.
+- **A standby that is gone and used no slot leaves no row at all.** Compare the number of rows with the number of standbys you expect.
+
+### failover_status_check.sql
+
+After a switchover, failover or replica promote: what role this node has now, when it was promoted, and whether replication in the new direction is ready. Run it on both nodes and compare. The result is a two-column list (check, value), easy to read in pgAdmin.
+
+Requirements:
+
+- PostgreSQL 13 or later.
+- `pg_monitor` membership (`GRANT pg_monitor TO <user>;`). `pg_read_all_stats` alone is **not** enough: the timeline history file is read with `pg_ls_waldir()`, which needs `pg_monitor`, and the whole query fails without it.
+
+Settings: `display_tz` (time zone of the times shown, default `Europe/Istanbul`) and `ready_lag_bytes` (16 MB, the lag below which the standby counts as ready to switch back).
+
+| Row | Meaning |
+|---|---|
+| Role | `PRIMARY` (read-write) or `STANDBY / REPLICA` (read-only), from `pg_is_in_recovery()` |
+| Timeline | Goes up by one at every promote. Read from the current WAL file name on a primary, and from the WAL receiver on a standby: a standby's `pg_control_checkpoint()` shows the previous timeline until its next restartpoint |
+| Promoted at | **Primary only.** Creation time of the current timeline's `.history` file, which is written at promote. Timeline 1 means the node was never promoted. A server restored from a backup also gets a new timeline, so the time can be a restore time too |
+| Timeline history received | **Standby only.** When the history file reached this node, not when the primary was promoted |
+| Server started | Last start of PostgreSQL. Azure may restart a node after promoting it; a plain promote does not restart, so this is not the promote time |
+| Last checkpoint / restartpoint | For information |
+| Privilege: pg_read_all_stats | `NO` means the replication rows below show no details |
+| Connected standbys | Standbys that apply WAL. `0` on a new primary: replication in the new direction is not set up yet |
+| Standby n | One row per standby: address, state and sync mode, connect time, bytes not replayed yet, time lag |
+| WAL receivers without replay | `pg_receivewal` or Azure's internal connection. Not standbys; listed so that they are not mistaken for one |
+| WAL receiver | Standby only: `streaming`, the primary it receives from, the timeline, and the time of the last message. A last message close to "Now" means the connection is alive |
+| Received but not replayed | Standby only: WAL received and not applied yet |
+| Since last replayed transaction | Standby only. Grows on its own while the primary has no writes; not a problem by itself |
+| Replication slots | Every slot, whether it is active, and the WAL it keeps |
+
+`>> STATUS`:
+
+| Value | Meaning |
+|---|---|
+| `STANDBY: receiving WAL from the primary` | The standby is healthy |
+| `STANDBY: WAL receiver is not streaming` | The standby gets no WAL. Check its log; a common cause after a switchover is `primary_slot_name` pointing to a slot that does not exist on the new primary |
+| `PRIMARY: connections exist but their details are hidden` | Grant `pg_read_all_stats` (or `pg_monitor`) |
+| `PRIMARY: no standby connected` | Replication in the new direction is not set up yet; on Azure it may still be being built |
+| `PRIMARY: standby streaming and less than 16 MB behind` | Ready to switch back |
+| `PRIMARY: standby connected but not caught up yet` | Wait and run again |
+
+A switchover timeline from the two nodes:
+
+| Source | Event |
+|---|---|
+| New primary, *Promoted at* | Promote, start of the new timeline |
+| New primary, *Server started* | Azure's restart after the promote, if there was one |
+| New standby, *Server started* | The old primary came back as a standby |
+| New primary, *Standby n*, connect time | Replication in the new direction connected |
+| New primary, *Standby n*, replay behind near 0 | Ready to switch back |
+
+The moment the switchover was started is in Azure Portal, under **Activity log**. The moment replication fully caught up is not stored in PostgreSQL. Look in the server log (on Azure, Log Analytics `PostgreSQLLogs`) for `started streaming`, `is now a synchronous standby` and `selected new timeline ID`, or at the Azure Monitor metrics `Max Physical Replication Lag` and `Read Replica Lag` (1-minute granularity).
+
+### Measuring lag
+
+- **From the primary** (`replay_behind`, `replay_lag`) is the most reliable. A standby only knows what it received and what it applied, not what the primary has that it never received.
+- **From a standby,** `now() - pg_last_xact_replay_timestamp()` grows while the primary is idle, and "received equals replayed" can look like zero lag while the standby is cut off from the primary. Check the WAL receiver's last message time as well.
+- **Heartbeat,** for an exact figure that does not depend on traffic. On the primary, create a one-row table and update it regularly, for example every 10 seconds with `pg_cron`:
+
+  ```sql
+  CREATE TABLE replication_heartbeat (id int PRIMARY KEY, ts timestamptz NOT NULL);
+  INSERT INTO replication_heartbeat VALUES (1, now());
+  UPDATE replication_heartbeat SET ts = now() WHERE id = 1;
+  ```
+
+  On the standby, the lag is `SELECT now() - ts FROM replication_heartbeat WHERE id = 1;`. The two servers' clocks must be in sync.
+
+### Azure Database for PostgreSQL Flexible Server notes
+
+- **The HA standby accepts no connections.** Watch it from the primary (`sync_state = 'sync'` in `replica_check.sql`) and in the Portal's HA health status. If it does not show up in `pg_stat_replication`, ask Azure:
+
+  ```bash
+  az postgres flexible-server show -g <resource-group> -n <server> --query "highAvailability.state" -o tsv
+  ```
+
+  `CreatingStandby` or `ReplicatingData` means it is still being built; `Healthy` means it is ready.
+- **A read replica is a separate server** with its own FQDN and asynchronous streaming replication. Run standby-side checks by connecting to it. A slot named `azure_geoasyncreplica_...` with `sync_state = async` is such a replica, not an HA standby. Switch back to it with a **planned** switchover; a forced switchover does not wait for the lag and can lose data.
+- **`inet_server_addr()`** returns the VM's internal IP. It can differ from what DNS resolves to and changes after a failover.
+- **"Promote to primary server" (switchover)** needs virtual endpoints. The error `VirtualEndpointsRequiredForReplicaSiteSwap` means the primary has no read-write virtual endpoint, or the reader endpoint does not point to the replica being promoted. Create the endpoint under Primary, Replication, Create endpoint (reader target: that replica), then promote again.
+- **"Promote to independent server"** needs no virtual endpoint, but cannot be undone: the replica leaves replication for good.
+- **Promote to primary** expects the replica to have the same compute and storage configuration as the primary.
+- **Applications that connect through the virtual endpoint host names** need no connection string change after a switchover.
+
+  ```bash
+  az postgres flexible-server virtual-endpoint list -g <resource-group> --server-name <primary>
+  ```
+
+References:
+
+- [High availability – Azure Database for PostgreSQL Flexible Server](https://learn.microsoft.com/en-us/azure/postgresql/flexible-server/concepts-high-availability)
+- [Virtual endpoints for read replicas](https://learn.microsoft.com/en-us/azure/postgresql/flexible-server/concepts-read-replicas-virtual-endpoints)
+- [Switch over read replica to primary](https://docs.azure.cn/en-us/postgresql/read-replica/how-to-switch-over-replica-to-primary)
+
+---
+
 ## Azure Query Store
 
 Three scripts read Query Store on Azure Database for PostgreSQL Flexible Server:
@@ -451,6 +581,7 @@ Measures the effect of a change on specific queries, against the rest of the wor
 - **Vacuum, analyze and wraparound scripts:** tables with autovacuum disabled, a never-analyzed table, a partitioned table whose partitions alone were analyzed, a column with `SET STATISTICS 0`, and tables changed past the default and a per-table analyze threshold. Also a TOAST table and a temporary table held open by another session. The old and new versions were compared on the same data.
 - **Duplicate indexes:** on PostgreSQL 14.x and 17.x, copies of plain, primary key, unique, expression, partial, partitioned and replica identity indexes, unique constraints, a foreign key target and a deferrable constraint. Also indexes that differ only in operator class, sort order, `INCLUDE` columns, access method or `NULLS NOT DISTINCT`. Every suggested `DROP` was run, and afterwards only the `MANUAL` row was left. A newer copy with more scans was kept over an older unused one.
 - **Unused indexes, table sizes, pg_stat_statements:** on PostgreSQL 14.x and 17.x, with unused plain and partitioned indexes, a used unique index, a replica identity index, an invalid index left by a failed `CREATE UNIQUE INDEX CONCURRENTLY`, a materialized view, and a statistics reset. Every suggested `DROP` was run. `pg_stat_statements_top.sql` got one query per profile, including a disk-reading sort (I/O-bound on both versions, which checks the PostgreSQL 17 column rename) and a query run with `track_io_timing` off.
+- **Streaming replication:** on PostgreSQL 17.x with a primary, a standby on a slot, `pg_receivewal` on the primary and a cascaded one on the standby, and an unused slot. Both scripts also ran on 14.x. Checked as a superuser, a `pg_monitor` member, a `pg_read_all_stats` member, a `NOINHERIT` member and a user with no privileges. Scenarios: replay paused with 61 MB of WAL waiting, the standby stopped, a synchronous standby, a promote, a new standby built from the promoted node (first with a missing slot, then fixed), and the old primary left alone.
 - **Index build progress:** sampled every second while a `CREATE INDEX CONCURRENTLY` on 6 million rows first waited on an open writing transaction and then ran through its build and validation phases.
 
 The Query Store scripts were run against a table that mimics `qs_view`, not on Azure. `querystore_top_queries.sql` and `compare_between_two_timeline_with_query_ids.sql` were checked on 24 hours of mock data with one query per profile, a system query and a second database. Every total, rate and percentage matched the values computed by hand. The totals also matched the three scripts it replaces: `approx_cpu_calc.sql`, `cpu_disk_check.sql` and `cpu_check_with_tsi.sql`.
