@@ -50,7 +50,7 @@ SELECT SERVERPROPERTY('Edition') AS Edition,
        SERVERPROPERTY('ProductVersion') AS Version;
 ```
 
-- `ONLINE = ON` index rebuild ve `RESUMABLE` yalnızca **Enterprise / Developer**'da vardır.
+- `ONLINE = ON` index rebuild ve `RESUMABLE` yalnızca **Enterprise / Developer**'da (ve Azure SQL Database / Managed Instance'ta) vardır.
 - Standard'da online seçenek: **REORGANIZE**.
 
 ### Sürüm notu
@@ -98,28 +98,24 @@ Pay şu nedenlerle gerekli:
 
 ### 3.3 Kademeli shrink (mesai dışı)
 
-```sql
-USE <DB_NAME>;
-DECLARE @file  SYSNAME = N'<DATA_FILE>';
-DECLARE @final INT     = 8192;   -- nihai hedef (MB)
-DECLARE @step  INT     = 4096;   -- adım büyüklüğü (MB)
-DECLARE @target INT    = (SELECT size/128 FROM sys.database_files WHERE name = @file);
+[shrink_file_in_steps.sql](shrink_file_in_steps.sql) dosyayı adım adım küçültür. Hedef veritabanına bağlanıp (`USE <DB_NAME>`) en üstteki ayarları doldurun:
 
-WHILE @target > @final
-BEGIN
-    SET @target -= @step;
-    IF @target < @final SET @target = @final;
+| Ayar | Anlamı |
+|---|---|
+| `@FileName` | Mantıksal dosya adı (Adım 1'deki sorgudan) |
+| `@FinalMB` | Nihai hedef (MB), bkz. 3.2 |
+| `@StepMB` | Her `SHRINKFILE` çağrısında küçültülecek miktar (MB) |
+| `@UseLowPriority` | `1`: SQL Server 2022+ ve Azure'da `WAIT_AT_LOW_PRIORITY (ABORT_AFTER_WAIT = SELF)` eklenir; eski sürümlerde kendiliğinden kapalıdır |
 
-    DBCC SHRINKFILE (@file, @target)
-        WITH WAIT_AT_LOW_PRIORITY (ABORT_AFTER_WAIT = SELF);   -- SQL 2022+
+Script her adımdan sonra dosyanın **gerçek** boyutunu yazar (`Step 3: 224 MB -> 215 MB`). Bir adımda dosya küçülmezse durur: ya kullanılan alanın altına inilemiyordur ya da shrink kilit beklerken vazgeçmiştir. Hedef kullanılan alanın altındaysa en başta uyarır. Dosya adı yanlışsa veritabanındaki mantıksal adları listeler.
 
-    RAISERROR('Shrunk to %d MB', 0, 1, @target) WITH NOWAIT;
-END
-```
+**`WAIT_AT_LOW_PRIORITY` neyi kapsar, neyi kapsamaz:**
 
-- `WAIT_AT_LOW_PRIORITY (ABORT_AFTER_WAIT = SELF)`: shrink kilit için 1 dakikadan fazla beklerse **kendini** iptal eder; uygulama sorgularını bloklamaz. İptal olursa scripti tekrar çalıştırmak yeterli; başlangıç boyutu otomatik okunur.
-- **SQL 2019 ve öncesi:** `WITH WAIT_AT_LOW_PRIORITY` satırını kaldırın; bloklanmayı monitoring sorgusuyla takip edin.
-- İlk adım beklenenden uzun sürebilir (dosya sonunda yoğun veri varsa). Sonraki adımlar genelde hızlanır.
+- Kapsadığı: shrink'in başlarken istediği şema kilidi (Sch-M). Uzun süren bir sorgu yüzünden bu kilidi 1 dakika içinde alamazsa shrink **hata vermeden** vazgeçer ve beklerken diğer sorguları bloklamaz. Script bunu "No progress" olarak görür ve durur.
+- Kapsamadığı: sayfa taşırken alınan kilitler. Taşınacak sayfada başka bir transaction kilit tutuyorsa shrink normal şekilde bekler; 1 dakikada iptal **olmaz**. Testte açık bir `UPDATE` transaction'ı yüzünden 75 saniye `LCK_M_BU` beklemesinde kaldı ve transaction bitene kadar bekledi. Bu sırada shrink'in elindeki kilitler de başka sorguları bekletebilir.
+- Bu yüzden shrink'i yine mesai dışında çalıştırın ve 3.4'teki sorguyla `blocking_session_id`'yi izleyin. Uzun bekleme olursa shrink'i durdurmak güvenlidir (bkz. 3.6).
+
+İlk adım beklenenden uzun sürebilir (dosya sonunda yoğun veri varsa). Sonraki adımlar genelde hızlanır.
 
 ### 3.4 İzleme
 
@@ -139,6 +135,7 @@ WHERE command LIKE 'Dbcc%';
 | `DbccFilesCompact` | Sayfa taşıma aşaması (asıl iş) |
 | `percent_complete` | **O anki tek SHRINKFILE çağrısının** yüzdesi, döngünün tamamı değil |
 | `PAGEIOLATCH_SH` | Diskten sayfa okuma beklemesi; shrink için normal |
+| `LCK_M_BU`, `LCK_M_X`, `LCK_M_S` … | Shrink başka bir oturumun kilidini bekliyor; `blocking_session_id` kim olduğunu gösterir. `WAIT_AT_LOW_PRIORITY` bu beklemeyi kesmez |
 | `blocking_session_id = 0` | Bloklanma yok (en önemli gösterge) |
 | `estimated_completion_time` | Shrink için güvenilir değil |
 
@@ -147,7 +144,7 @@ WHERE command LIKE 'Dbcc%';
 ### 3.5 Kilit davranışı
 
 - Veritabanı **kilitlenmez**; kullanıcılar çalışmaya devam eder.
-- Shrink sayfa/obje bazında kısa süreli kilitler alır; bazı anlarda kısa Sch-M kilidi ister. `WAIT_AT_LOW_PRIORITY` bu riski yönetir.
+- Shrink sayfa/obje bazında kısa süreli kilitler alır ve başlarken Sch-M kilidi ister. `WAIT_AT_LOW_PRIORITY` yalnızca bu başlangıç kilidini kapsar; sayfa taşırken oluşan kilit beklemelerini kapsamaz (bkz. 3.3).
 - Yoğun disk I/O yapar → uygulama yavaşlayabilir. Bu yüzden mesai dışında çalıştırın.
 - **Database backup ile aynı anda çalışamaz.** Backup job zamanlamasını kontrol edin.
 
@@ -180,125 +177,28 @@ Bu nedenle shrink'ten sonra index bakımı yapılmazsa sorgu performansı (özel
 | Enterprise / Developer | ONLINE + RESUMABLE REBUILD | REORGANIZE |
 | Standard | REORGANIZE | REORGANIZE |
 
-Özellikler:
+Script: [index_maintenance_after_shrink.sql](index_maintenance_after_shrink.sql). Hedef veritabanına bağlanıp (`USE <DB_NAME>`) çalıştırın. Ayarlar en üstte: `@MinPageCount` (1000), `@ReorganizePercent` (5), `@RebuildPercent` (30), `@MaxDop` (2), `@UpdateStatistics` (1). Ayrıntılar: [README](../README.md#index_maintenance_after_shrinksql).
 
 - 1000 sayfadan küçük index'ler atlanır.
 - Büyükten küçüğe işler (en ağır iş başta biter, ilerleme net görünür).
 - Her index ayrı TRY/CATCH; biri hata verirse diğerleri devam eder.
-- Rebuild kilit için 1 dakikadan fazla beklerse kendini iptal eder.
-- Sonunda `sp_updatestats` (REORGANIZE istatistik güncellemez).
-
-```sql
-USE <DB_NAME>;
-SET NOCOUNT ON;
-
-DECLARE @isEnterprise BIT =
-    CASE WHEN CAST(SERVERPROPERTY('EngineEdition') AS INT) = 3 THEN 1 ELSE 0 END;
-
-RAISERROR('Edition: %s', 0, 1, @@VERSION) WITH NOWAIT;
-IF @isEnterprise = 1 RAISERROR('Mod: ONLINE REBUILD + REORGANIZE', 0, 1) WITH NOWAIT;
-ELSE                 RAISERROR('Mod: Standard edition -> sadece REORGANIZE', 0, 1) WITH NOWAIT;
-
-IF OBJECT_ID('tempdb..#idx') IS NOT NULL DROP TABLE #idx;
-
-SELECT  s.name  AS SchemaName,
-        o.name  AS TableName,
-        i.name  AS IndexName,
-        MAX(ps.avg_fragmentation_in_percent) AS Frag,
-        SUM(ps.page_count)                   AS PageCount,
-        i.allow_page_locks
-INTO    #idx
-FROM    sys.dm_db_index_physical_stats(DB_ID(), NULL, NULL, NULL, 'LIMITED') ps
-JOIN    sys.indexes i ON i.object_id = ps.object_id AND i.index_id = ps.index_id
-JOIN    sys.objects o ON o.object_id = i.object_id
-JOIN    sys.schemas s ON s.schema_id = o.schema_id
-WHERE   ps.index_id > 0
-  AND   ps.alloc_unit_type_desc = 'IN_ROW_DATA'
-  AND   i.type IN (1, 2)              -- clustered / nonclustered rowstore
-  AND   i.is_disabled = 0
-  AND   i.is_hypothetical = 0
-  AND   o.is_ms_shipped = 0
-GROUP BY s.name, o.name, i.name, i.allow_page_locks
-HAVING  SUM(ps.page_count) >= 1000
-   AND  MAX(ps.avg_fragmentation_in_percent) >= 5;
-
-DECLARE @total INT = (SELECT COUNT(*) FROM #idx), @n INT = 0;
-RAISERROR('Islenecek index sayisi: %d', 0, 1, @total) WITH NOWAIT;
-
-DECLARE @s SYSNAME, @t SYSNAME, @i SYSNAME, @f FLOAT, @p BIGINT, @apl BIT,
-        @sql NVARCHAR(MAX), @op NVARCHAR(20), @msg NVARCHAR(2000), @start DATETIME2;
-
-DECLARE c CURSOR LOCAL FAST_FORWARD FOR
-    SELECT SchemaName, TableName, IndexName, Frag, PageCount, allow_page_locks
-    FROM #idx ORDER BY PageCount DESC;
-
-OPEN c;
-FETCH NEXT FROM c INTO @s, @t, @i, @f, @p, @apl;
-
-WHILE @@FETCH_STATUS = 0
-BEGIN
-    SET @n += 1;
-    SET @sql = NULL;
-    SET @op = NULL;
-
-    IF @f >= 30 AND @isEnterprise = 1
-    BEGIN
-        SET @op = N'REBUILD';
-        SET @sql = N'ALTER INDEX ' + QUOTENAME(@i) + N' ON ' + QUOTENAME(@s) + N'.' + QUOTENAME(@t)
-                 + N' REBUILD WITH (ONLINE = ON (WAIT_AT_LOW_PRIORITY (MAX_DURATION = 1 MINUTES, ABORT_AFTER_WAIT = SELF)),'
-                 + N' RESUMABLE = ON, MAXDOP = 2);';
-    END
-    ELSE IF @apl = 1
-    BEGIN
-        SET @op = N'REORGANIZE';
-        SET @sql = N'ALTER INDEX ' + QUOTENAME(@i) + N' ON ' + QUOTENAME(@s) + N'.' + QUOTENAME(@t)
-                 + N' REORGANIZE;';
-    END
-
-    IF @sql IS NULL
-    BEGIN
-        SET @msg = CONCAT('[', @n, '/', @total, '] ATLANDI (ALLOW_PAGE_LOCKS=OFF): ', @s, '.', @t, '.', @i);
-        RAISERROR('%s', 0, 1, @msg) WITH NOWAIT;
-    END
-    ELSE
-    BEGIN
-        SET @start = SYSDATETIME();
-        BEGIN TRY
-            EXEC sys.sp_executesql @sql;
-            SET @msg = CONCAT('[', @n, '/', @total, '] ', @op, ' OK  ', @s, '.', @t, '.', @i,
-                              '  frag=', CAST(@f AS DECIMAL(5,1)), '%  pages=', @p,
-                              '  sure=', DATEDIFF(SECOND, @start, SYSDATETIME()), 's');
-        END TRY
-        BEGIN CATCH
-            SET @msg = CONCAT('[', @n, '/', @total, '] ', @op, ' HATA ', @s, '.', @t, '.', @i,
-                              ' -> ', ERROR_MESSAGE());
-        END CATCH
-        RAISERROR('%s', 0, 1, @msg) WITH NOWAIT;
-    END
-
-    FETCH NEXT FROM c INTO @s, @t, @i, @f, @p, @apl;
-END
-
-CLOSE c;
-DEALLOCATE c;
-
-RAISERROR('Istatistikler guncelleniyor...', 0, 1) WITH NOWAIT;
-EXEC sys.sp_updatestats;
-RAISERROR('Bitti.', 0, 1) WITH NOWAIT;
-```
-
-> **Dikkat:** Değişken içeren mesajları `RAISERROR(@msg, ...)` ile değil, `RAISERROR('%s', 0, 1, @msg)` ile basın. Aksi halde mesajdaki `%` karakteri format kodu sanılır ve *Msg 2787 Invalid format specification* hatası alınır.
-
-**Sürüm notları:** `RESUMABLE` → 2017+ Enterprise. Online rebuild'de `WAIT_AT_LOW_PRIORITY` → 2014+ Enterprise. Eski sürümde ilgili seçenekleri kaldırın.
+- Online rebuild başlarken kilit için 1 dakikadan fazla beklerse kendini iptal eder (`WAIT_AT_LOW_PRIORITY`).
+- `RESUMABLE` desteklenmeyen index'ler (key'inde computed veya `rowversion` kolon olanlar) resumable olmadan online rebuild edilir. Başka bir resumable kısıtına takılan index'te de aynı şekilde tekrar denenir.
+- Enterprise'ta `ALLOW_PAGE_LOCKS = OFF` olan index'ler REORGANIZE edilemediği için eşikten bağımsız online rebuild edilir; Standard'da atlanır.
+- Sonunda yalnızca REORGANIZE edilen index'lerin istatistikleri güncellenir (REORGANIZE istatistik güncellemez, REBUILD günceller). Eski sürümdeki `sp_updatestats` bütün veritabanını dolaşıyordu.
 
 ### Script çıktısını okumak
 
 | Satır | Anlam |
 |---|---|
-| `OK` | Başarılı |
-| `ATLANDI` | `ALLOW_PAGE_LOCKS = OFF`; REORGANIZE yapılamaz (bazı uygulamalarda normal) |
-| `HATA` | İncelenmeli; tek başına tekrar çalıştırılabilir |
-| `Bitti.` | İstatistik güncellemesi dahil tamamlandı |
+| `(n/toplam) REBUILD OK` / `REORGANIZE OK` | Başarılı |
+| `REBUILD (not resumable) OK` | Resumable desteklenmediği için normal online rebuild yapıldı |
+| `SKIPPED (ALLOW_PAGE_LOCKS = OFF ...)` | Standard edition: REORGANIZE yapılamaz, online rebuild de yok (bazı uygulamalarda normal) |
+| `ERROR` | İncelenmeli; hata mesajı satırın sonunda. Tek başına tekrar çalıştırılabilir |
+| `statistics OK` | REORGANIZE edilen index'in istatistiği güncellendi |
+| `Done.` | Tamamlandı |
+
+Mesajlar `[1/5]` yerine `(1/5)` ile başlar: `sqlcmd` (ve Agent job çıktısı) mesajın başındaki köşeli parantezleri ODBC öneki sanıp siler.
 
 ### Durdurmak
 
@@ -318,7 +218,7 @@ FROM sys.index_resumable_operations;
 ## 6. Sonuç Kontrolü
 
 ```sql
-SELECT OBJECT_NAME(ps.object_id) AS TableName, i.name AS IndexName,
+SELECT OBJECT_NAME(ps.object_id, DB_ID('<DB_NAME>')) AS TableName, i.name AS IndexName,
        CAST(ps.avg_fragmentation_in_percent AS DECIMAL(5,1)) AS Frag, ps.page_count
 FROM sys.dm_db_index_physical_stats(DB_ID('<DB_NAME>'), NULL, NULL, NULL, 'LIMITED') ps
 JOIN <DB_NAME>.sys.indexes i ON i.object_id = ps.object_id AND i.index_id = ps.index_id

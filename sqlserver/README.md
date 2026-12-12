@@ -11,9 +11,11 @@ The scripts carry no comments; this file explains what they do, how to run them 
 | [tuning/column_length_check.sql](tuning/column_length_check.sql) | Real maximum and average length of the data in one column, against its declared type |
 | [tuning/query_store.md](tuning/query_store.md) | Query Store guide: setup, settings, cleanup, the READ_ONLY problem, useful queries, a case note |
 | [operations/shrink_rebuild_dbs.md](operations/shrink_rebuild_dbs.md) | Runbook: online shrink followed by index maintenance (SQL Server 2022) |
+| [operations/shrink_file_in_steps.sql](operations/shrink_file_in_steps.sql) | Shrinks one file in steps, reports the real size after each step and stops when it makes no progress |
+| [operations/index_maintenance_after_shrink.sql](operations/index_maintenance_after_shrink.sql) | Edition-aware index maintenance of the current database: online (resumable) rebuild or reorganize |
 | [operations/failoversteps.md](operations/failoversteps.md) | Runbook: planned manual failover of an Always On availability group with T-SQL |
 
-All scripts run in SSMS or Azure Data Studio, or with `sqlcmd -i <file>`. They only read, apart from creating temporary tables, and they never execute the commands they generate.
+All scripts run in SSMS or Azure Data Studio, or with `sqlcmd -i <file>`. The scripts in `tuning/` only read, apart from creating temporary tables, and they never execute the commands they generate. The two scripts in `operations/` **do** change the database: one shrinks a file, the other rebuilds and reorganizes indexes.
 
 ---
 
@@ -119,7 +121,7 @@ Lists data and log files that would shrink by at least 500 MB. Same requirements
   - `SAKIN - 7+ gundur bos`: quiet, nothing for more than 7 days
   - `AKTIF - mesai disi yap`: active, shrink outside business hours
 - **`effort`:** based on used space: `KOLAY` (under 250 MB, seconds), `ORTA` (under 2 GB, minutes), `AGIR` (larger; plan a rebuild afterwards).
-- **`shrink_cmd`:** a ready `DBCC SHRINKFILE` command. On SQL Server 2022+ and Managed Instance it includes `WAIT_AT_LOW_PRIORITY (ABORT_AFTER_WAIT = SELF)`, so the shrink steps aside instead of blocking other sessions. Older versions do not support that option, so it is left out there.
+- **`shrink_cmd`:** a ready `DBCC SHRINKFILE` command. On SQL Server 2022+ and Managed Instance it includes `WAIT_AT_LOW_PRIORITY (ABORT_AFTER_WAIT = SELF)`: if the shrink cannot get the schema lock it needs to start within a minute, it gives up quietly instead of blocking other sessions while it waits. It does not cover the lock waits during page movement; see [operations/shrink_file_in_steps.sql](#shrink_file_in_stepssql). Older versions do not support that option, so it is left out there.
 
 Shrinking fragments indexes; follow [operations/shrink_rebuild_dbs.md](operations/shrink_rebuild_dbs.md) for the whole procedure.
 
@@ -135,6 +137,50 @@ Set `@SchemaName`, `@TableName` and `@ColumnName` and run it in the table's data
 
 ---
 
+## shrink_file_in_steps.sql
+
+Shrinks one data or log file of the current database in steps, for the procedure in [operations/shrink_rebuild_dbs.md](operations/shrink_rebuild_dbs.md). Requires SQL Server 2017 or later. Connect to the database and set:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `@FileName` | `<DATA_FILE>` | Logical file name. A wrong name stops the script with a list of the database's logical names |
+| `@FinalMB` | `8192` | Final size in MB. Below the used space the file cannot shrink; the script warns at the start |
+| `@StepMB` | `4096` | MB removed per `DBCC SHRINKFILE` call. Smaller steps mean shorter lock periods and a stop point more often |
+| `@UseLowPriority` | `1` | Adds `WAIT_AT_LOW_PRIORITY (ABORT_AFTER_WAIT = SELF)` on SQL Server 2022+, Azure SQL Database and Managed Instance. Turned off by itself on older versions |
+
+After every step it prints the file's real size (`Step 3: 224 MB -> 215 MB (target 204 MB, 0 s)`). When a step does not make the file smaller it stops: either the file cannot get smaller, or the shrink gave up waiting for its starting lock. Run it again later to continue from where it stopped.
+
+**What `WAIT_AT_LOW_PRIORITY` does not do:** it only covers the schema lock a shrink needs to start. While moving pages the shrink waits for row and page locks like any other session; in the test it waited 75 seconds in `LCK_M_BU` behind an open transaction and did not give up after a minute. Watch `blocking_session_id` while it runs (query in the runbook) and stop it if it waits too long. Stopping loses no work.
+
+---
+
+## index_maintenance_after_shrink.sql
+
+Index maintenance for the current database after a shrink (or any time). Rowstore clustered and nonclustered indexes only, largest first, one `TRY/CATCH` per index.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `@MinPageCount` | `1000` | Smaller indexes are left alone |
+| `@ReorganizePercent` | `5` | Indexes below this fragmentation are left alone |
+| `@RebuildPercent` | `30` | From this fragmentation on: rebuild (where online rebuild is possible) |
+| `@MaxDop` | `2` | `MAXDOP` of the rebuilds |
+| `@UpdateStatistics` | `1` | Update the statistics of reorganized indexes at the end |
+
+What it does per edition:
+
+- **Enterprise, Developer, Evaluation, Azure SQL Database, Managed Instance:** `REBUILD WITH (ONLINE = ON (WAIT_AT_LOW_PRIORITY (MAX_DURATION = 1 MINUTES, ABORT_AFTER_WAIT = SELF)), RESUMABLE = ON, MAXDOP = n)` from `@RebuildPercent`, `REORGANIZE` below it.
+  - `RESUMABLE` (SQL Server 2017+) is left out for indexes that cannot use it: a computed or `rowversion` column in the key, also through the clustered key of a nonclustered index. If a rebuild still fails with a resumable-related error, it is retried once without `RESUMABLE`. These rows say `REBUILD (not resumable)`.
+  - An index with `ALLOW_PAGE_LOCKS = OFF` cannot be reorganized, so it is rebuilt online whatever its fragmentation.
+- **Standard, Web, Express:** `REORGANIZE` only, since rebuilds there are offline. Indexes with `ALLOW_PAGE_LOCKS = OFF` are skipped.
+
+`REORGANIZE` does not update statistics, `REBUILD` does (with a full scan). At the end the script therefore runs `UPDATE STATISTICS` only for the indexes it reorganized, instead of `sp_updatestats` over the whole database.
+
+Messages start with `(n/total)`, not `[n/total]`: `sqlcmd` and SQL Agent job output strip a leading bracketed part of a message, taking it for an ODBC driver prefix.
+
+A stopped resumable rebuild stays paused and holds resources; the runbook shows how to resume or abort it.
+
+---
+
 ## Testing
 
 Tested on SQL Server 2019 Developer (CU32) and SQL Server 2022 Standard (CU27) in Docker. The scenario had a fragmented table with a LOB column, foreign keys, constraints, a trigger and statistics, a partitioned table, a columnstore table with deleted rows, a Query Store workload and a nearly empty 1 GB database. Every script ran without errors on both, and the generated REBUILD, REORGANIZE and SHRINKFILE commands were executed successfully.
@@ -144,3 +190,10 @@ Changes the tests led to:
 - `GREATEST` (SQL Server 2022+) replaced in `all_db_status_usage_check.sql` and `shrink_status_check.sql`. Both failed on 2019 before.
 - Standard edition rejects `ONLINE = ON` (`Msg 1712`), so `table_analyzer.sql` falls back to `ONLINE = OFF` there.
 - The columnstore section generated the same REORGANIZE command once per rowgroup; it now generates one per index partition.
+
+The two `operations/` scripts were tested on SQL Server 2019, 2022 and 2025 Developer and 2022 Standard in Docker, on a database with indexes fragmented from 2% to 98%, a computed column and a `rowversion` column in index keys, and a primary key with `ALLOW_PAGE_LOCKS = OFF`:
+
+- **Index maintenance:** every path ran: resumable rebuild, rebuild without `RESUMABLE` (found in advance, and through the retry when the advance check was disabled), online rebuild because of disabled page locks, reorganize with statistics update, and the skip on Standard. Fragmentation was 0–2% afterwards. The old script in the runbook failed on the computed-column index on all three versions and left it 90% fragmented.
+- **Stepwise shrink:** a target above, at and below the used space, a wrong file name, and SQL Server 2019 without `WAIT_AT_LOW_PRIORITY`. The old loop in the runbook reported "Shrunk to 60 MB" for a file that stayed at 106 MB.
+- **`WAIT_AT_LOW_PRIORITY` on `DBCC SHRINKFILE`:** with an open transaction holding locks on the tables being moved, the shrink waited in `LCK_M_BU` until the transaction ended (over a minute), without giving up.
+- **Failover runbook:** the queries were run on 2019, 2022 and 2025 without an availability group, to check their syntax. The failover itself needs a Windows cluster and was not tested.
