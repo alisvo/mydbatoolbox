@@ -2,6 +2,8 @@
 
 Tek script ([rman_backup.sh](rman_backup.sh)) ve veritabanı başına bir config dosyası ([mydb.cfg](mydb.cfg)).
 
+Bir şey kaybolduğunda veya bozulduğunda geri dönüş adımları: [restore_recovery_runbook.md](restore_recovery_runbook.md).
+
 ## Strateji
 
 | Katman | Nasıl | Saklama |
