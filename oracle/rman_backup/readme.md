@@ -3,6 +3,7 @@
 Tek script ([rman_backup.sh](rman_backup.sh)) ve veritabanı başına bir config dosyası ([mydb.cfg](mydb.cfg)).
 
 Bir şey kaybolduğunda veya bozulduğunda geri dönüş adımları: [restore_recovery_runbook.md](restore_recovery_runbook.md).
+Test ortamını prod'dan yenileme (RMAN DUPLICATE): [duplicate_test_refresh_runbook.md](duplicate_test_refresh_runbook.md).
 
 ## Strateji
 
