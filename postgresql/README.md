@@ -32,6 +32,7 @@ The scripts carry no comments; this file explains what they do, how to run them 
 | [backup/pg_dump_backup.sh](backup/pg_dump_backup.sh) | Dumps every database and the roles, checks each dump and removes old backups only after a fully successful run |
 | [backup/archive_status.sql](backup/archive_status.sql) | Whether WAL archiving works, how many WAL files wait to be archived and the size of `pg_wal` |
 | [backup/recovery_status.sql](backup/recovery_status.sql) | During a point-in-time recovery or on a standby: replay position, recovery target, pause state and the next step |
+| [problems/pg_errors_quick_guide.md](problems/pg_errors_quick_guide.md) | Quick guide (in Turkish) to common PostgreSQL errors: the exact message, what the server log adds, where to look and the fix |
 
 The other files in this folder are not documented here yet.
 
@@ -711,5 +712,6 @@ After the recovery ends the `recovery_target_*` settings are still in the config
   - **`pg_dump_backup.sh`:** a normal run including a database name with a space, retention with backups 10 days old, a stopped server, a `pg_read_all_data` user with and without large object grants, `COMPRESS=zstd` and `COMPRESS=6` with `pg_dump` 14, and two runs in the same second. Each dump was restored and its row counts, sequence values, large objects and owners compared.
   - **`archive_status.sql`:** healthy archiving, an archive directory that could not be written while 2 million rows were inserted, and the recovery after the fix. Run as a superuser, a `pg_monitor` member and a user with neither.
   - **`recovery_status.sql`:** on a primary, during replay, paused at a recovery target, after `pg_wal_replay_resume()`, after a restart with the targets still set, and on a streaming standby with replay running and paused.
+- **Error guide:** every message in [problems/pg_errors_quick_guide.md](problems/pg_errors_quick_guide.md) was produced on PostgreSQL 17.12 in Docker, including a full tablespace disk, a full `pg_wal` disk with a server crash, a lost replication slot with its standby, standby query conflicts and a backend killed with `kill -9`. Each fix in the guide was applied and checked.
 
 The Query Store scripts were run against a table that mimics `qs_view`, not on Azure. `querystore_top_queries.sql` and `compare_between_two_timeline_with_query_ids.sql` were checked on 24 hours of mock data with one query per profile, a system query and a second database. Every total, rate and percentage matched the values computed by hand. The totals also matched the three scripts it replaces: `approx_cpu_calc.sql`, `cpu_disk_check.sql` and `cpu_check_with_tsi.sql`.
