@@ -22,6 +22,12 @@ The scripts carry no comments; this file explains what they do, how to run them 
 | [tuning/pg_stat_statements_top.sql](tuning/pg_stat_statements_top.sql) | Most expensive queries since the last `pg_stat_statements` reset, with a cost profile |
 | [streaming_replication/replica_check.sql](streaming_replication/replica_check.sql) | Health of every replication connection and replication slot, with a status per row |
 | [streaming_replication/failover_status_check.sql](streaming_replication/failover_status_check.sql) | A node's role, timeline and promote time, and whether replication in the new direction is ready after a switchover |
+| [space/bloat_reclaim_runbook.md](space/bloat_reclaim_runbook.md) | Runbook (in Turkish): finding bloat and reclaiming space with VACUUM, VACUUM FULL, pg_repack and REINDEX, with measured time, WAL, disk and locking |
+| [space/table_bloat_estimate.sql](space/table_bloat_estimate.sql) | Table bloat estimated from planner statistics, without reading the data or any extension |
+| [space/index_bloat_estimate.sql](space/index_bloat_estimate.sql) | B-tree index bloat estimated from planner statistics, deduplication included |
+| [space/bloat_measure.sql](space/bloat_measure.sql) | Free and dead space of one table, its TOAST table and its indexes, measured with `pgstattuple` |
+| [space/vacuum_horizon_blockers.sql](space/vacuum_horizon_blockers.sql) | Sessions, prepared transactions, replication slots and standbys that stop VACUUM from removing dead rows |
+| [space/reclaim_leftovers.sql](space/reclaim_leftovers.sql) | Invalid indexes and pg_repack objects left by interrupted operations, with the command that cleans each up |
 
 The other files in this folder are not documented here yet.
 
@@ -569,6 +575,58 @@ Measures the effect of a change on specific queries, against the rest of the wor
 
 ---
 
+## Bloat and space reclaim
+
+The scripts in `space/` find where deleted and updated rows have left unused space, and what stops VACUUM from cleaning them. Which method to use, and what each one locks and costs, is in the runbook [space/bloat_reclaim_runbook.md](space/bloat_reclaim_runbook.md) (in Turkish). All scripts run in the current database.
+
+### table_bloat_estimate.sql and index_bloat_estimate.sql
+
+These scripts estimate how much space each table or B-tree index would need if it were written from scratch, and compare that with its size on disk. They read only the catalogs (`pg_class`, `pg_stats`), not the data, and need no extension. Settings: `schema_name` (`NULL` for all), `min_size_mb` (`10`) and `top_n` (`50`).
+
+- **`est_needed_mb`:** the size after `VACUUM FULL` or `REINDEX`. The estimate is built from the row count, each column's average width and null fraction, alignment and the `fillfactor` (100 for tables and 90 for B-tree indexes when not set).
+- **`est_bloat_mb`, `est_bloat_pct`:** the difference between the size on disk and `est_needed_mb`. It is never shown below zero.
+- **Indexes and deduplication:** B-tree indexes store repeated values once (PostgreSQL 13+). The script estimates the number of distinct keys from `n_distinct`. For an index on several columns it multiplies the columns' counts, which overestimates when the columns are related; such rows are marked in `note`. Unique indexes, indexes with `INCLUDE` columns and indexes on `numeric`, `jsonb`, float, array, composite or range columns are treated as not deduplicated.
+- **Empty estimate:** the estimate columns are `NULL` when the table has never been analyzed or a column has no statistics; `note` says which.
+- **Fresh statistics needed:** right after a large `DELETE`, before `ANALYZE` or autovacuum runs, the estimate still counts the deleted rows. In testing, a table with 75% of its rows deleted showed no bloat until it was analyzed. Run `ANALYZE` first.
+- **Not covered:** TOAST tables (only their size is shown) and indexes other than B-tree.
+
+### bloat_measure.sql
+
+This script measures one table, its TOAST table and its indexes with the `pgstattuple` extension. Settings: `table_name` (a `regclass`, e.g. `'public.orders'`) and `exact`.
+
+- **`exact = false` (default):** the table and its TOAST table are measured with `pgstattuple_approx`. It skips pages that the visibility map marks all-visible and takes their free space from the free space map. `note` shows the share of pages actually read.
+- **`exact = true`:** the table and its TOAST table are read in full with `pgstattuple`.
+- **B-tree indexes** are always read in full with `pgstatindex`. Other index types are listed with their size only.
+- **`est_reclaim_mb`:** for a table, the free space plus the dead rows minus the space the `fillfactor` keeps free. For an index, the share of the leaf pages that a rebuild at the index's fillfactor would no longer need.
+- **Privileges:** `CREATE EXTENSION pgstattuple` needs a superuser. To run the functions, a superuser or a member of `pg_stat_scan_tables` is enough, without `SELECT` on the table.
+
+Full reads cause heavy I/O on large tables. Run them outside busy hours.
+
+### vacuum_horizon_blockers.sql
+
+This script lists everything that keeps the oldest visible transaction ID back, the oldest first. While any of these is held, VACUUM reports `dead but not yet removable` and the space cannot be reused.
+
+| `source` | What it is |
+|---|---|
+| `session` | A backend with a transaction ID or a snapshot: a write in an open transaction, or a `REPEATABLE READ` transaction. A `READ COMMITTED` transaction that only read and sits idle has neither and is not listed. WAL senders and autovacuum workers are left out |
+| `prepared transaction` | A `PREPARE TRANSACTION` that was never committed or rolled back |
+| `replication slot (physical)` | A slot's `xmin`, sent by a standby with `hot_standby_feedback = on`. It stays after the standby disconnects |
+| `replication slot (logical)` | A slot's `catalog_xmin`, which holds back cleanup of system catalogs only |
+| `standby feedback` | A standby with `hot_standby_feedback = on` connected without a slot |
+
+`xmin_age` is in transactions. `held_for` is the age of the session's transaction or of the prepared transaction.
+
+### reclaim_leftovers.sql
+
+This script lists what interrupted operations leave behind, with the command that removes each:
+
+- **Invalid indexes** named `_ccnew` come from an interrupted `REINDEX CONCURRENTLY`, including copies of TOAST indexes in `pg_toast`. Others come from a failed `CREATE INDEX CONCURRENTLY`. `still updated by every write` means the index is maintained on every write although no query uses it.
+- **`repack_trigger` and tables in the `repack` schema** are left when pg_repack is interrupted. Every write to the table is copied to the log table until they are removed, and pg_repack refuses to process the table again. The fix, `DROP EXTENSION pg_repack CASCADE; CREATE EXTENSION pg_repack;`, removes all pg_repack objects in the database. Do not run it while another pg_repack is working there.
+
+pg_repack itself skips a table that has an invalid index, prints only a warning and exits with code 0, so clean these up before repacking.
+
+---
+
 ## Testing
 
 `general_dbcheck.sql`, `grant_default_privileges.sql` and `check_all_privs_of_user.sql` were tested on PostgreSQL 16.16 and 17.12 in Docker, on scenarios built to make every section return rows:
@@ -583,5 +641,10 @@ Measures the effect of a change on specific queries, against the rest of the wor
 - **Unused indexes, table sizes, pg_stat_statements:** on PostgreSQL 14.x and 17.x, with unused plain and partitioned indexes, a used unique index, a replica identity index, an invalid index left by a failed `CREATE UNIQUE INDEX CONCURRENTLY`, a materialized view, and a statistics reset. Every suggested `DROP` was run. `pg_stat_statements_top.sql` got one query per profile, including a disk-reading sort (I/O-bound on both versions, which checks the PostgreSQL 17 column rename) and a query run with `track_io_timing` off.
 - **Streaming replication:** on PostgreSQL 17.x with a primary, a standby on a slot, `pg_receivewal` on the primary and a cascaded one on the standby, and an unused slot. Both scripts also ran on 14.x. Checked as a superuser, a `pg_monitor` member, a `pg_read_all_stats` member, a `NOINHERIT` member and a user with no privileges. Scenarios: replay paused with 61 MB of WAL waiting, the standby stopped, a synchronous standby, a promote, a new standby built from the promoted node (first with a missing slot, then fixed), and the old primary left alone.
 - **Index build progress:** sampled every second while a `CREATE INDEX CONCURRENTLY` on 6 million rows first waited on an open writing transaction and then ran through its build and validation phases.
+- **Bloat and space reclaim:** on PostgreSQL 17.12 with pg_repack 1.5.3, and all five scripts also on 14.x.
+  - **Estimates:** checked against the real size after `VACUUM FULL` on tables with scattered and random deletes, fixed-width columns, nulls, `numeric` and `jsonb` columns, fillfactor 80, updated rows and a TOAST-heavy table. Indexes covered: primary keys, deduplicated single- and multi-column indexes, an expression index and an index with `INCLUDE` columns. Also a table never analyzed and one analyzed before a large `DELETE`.
+  - **`bloat_measure.sql`:** both modes, before and after VACUUM, on a table with a GIN index. Run as a superuser, a `pg_stat_scan_tables` member and a user with neither.
+  - **`vacuum_horizon_blockers.sql`:** idle and active sessions in `READ COMMITTED` and `REPEATABLE READ`, a prepared transaction, a logical slot and a physical slot with a stopped standby. Also standbys with `hot_standby_feedback` on a slot and without one. Each holder was also checked with `VACUUM (VERBOSE)` to see whether it really kept dead rows.
+  - **`reclaim_leftovers.sql`:** an interrupted `REINDEX TABLE CONCURRENTLY`, a failed `CREATE UNIQUE INDEX CONCURRENTLY` and a `pg_repack` killed with `kill -9`. Every suggested fix was run, and the script then returned no rows.
 
 The Query Store scripts were run against a table that mimics `qs_view`, not on Azure. `querystore_top_queries.sql` and `compare_between_two_timeline_with_query_ids.sql` were checked on 24 hours of mock data with one query per profile, a system query and a second database. Every total, rate and percentage matched the values computed by hand. The totals also matched the three scripts it replaces: `approx_cpu_calc.sql`, `cpu_disk_check.sql` and `cpu_check_with_tsi.sql`.
