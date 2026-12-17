@@ -28,6 +28,10 @@ The scripts carry no comments; this file explains what they do, how to run them 
 | [space/bloat_measure.sql](space/bloat_measure.sql) | Free and dead space of one table, its TOAST table and its indexes, measured with `pgstattuple` |
 | [space/vacuum_horizon_blockers.sql](space/vacuum_horizon_blockers.sql) | Sessions, prepared transactions, replication slots and standbys that stop VACUUM from removing dead rows |
 | [space/reclaim_leftovers.sql](space/reclaim_leftovers.sql) | Invalid indexes and pg_repack objects left by interrupted operations, with the command that cleans each up |
+| [backup/backup_restore_runbook.md](backup/backup_restore_runbook.md) | Runbook (in Turkish): `pg_dump` and `pg_basebackup` backups, restoring one table, point-in-time recovery and restore drills, with measured times |
+| [backup/pg_dump_backup.sh](backup/pg_dump_backup.sh) | Dumps every database and the roles, checks each dump and removes old backups only after a fully successful run |
+| [backup/archive_status.sql](backup/archive_status.sql) | Whether WAL archiving works, how many WAL files wait to be archived and the size of `pg_wal` |
+| [backup/recovery_status.sql](backup/recovery_status.sql) | During a point-in-time recovery or on a standby: replay position, recovery target, pause state and the next step |
 
 The other files in this folder are not documented here yet.
 
@@ -627,6 +631,63 @@ pg_repack itself skips a table that has an invalid index, prints only a warning 
 
 ---
 
+## Backup and restore
+
+The files in `backup/` take and check backups and follow a recovery. When to use which backup, how to restore one table and how to recover to a point in time are in the runbook [backup/backup_restore_runbook.md](backup/backup_restore_runbook.md) (in Turkish).
+
+### pg_dump_backup.sh
+
+This script dumps the roles and every database that accepts connections. Each run writes to a new directory `BACKUP_ROOT/YYYYMMDD_HHMMSS/`:
+
+- `globals.sql` from `pg_dumpall --globals-only`. If the user cannot read role passwords, the script retries with `--no-role-passwords` and logs a warning. The file contains password hashes; protect it like the data.
+- One directory-format dump per database (`pg_dump -Fd -j JOBS --compress=COMPRESS`). Each dump is checked with `pg_restore --list`.
+- `backup.log`, and an empty `BACKUP_OK` file when every step succeeded.
+
+Settings are environment variables with defaults:
+
+| Variable | Default | |
+|---|---|---|
+| `BACKUP_ROOT` | `/backup/pg_dump` | Where the run directories go |
+| `RETENTION_DAYS` | `7` | Run directories older than this are removed, but only after a run with no errors |
+| `JOBS` | `4` | Parallel jobs per database |
+| `COMPRESS` | `zstd` | Passed to `--compress`. `pg_dump` before 16 accepts only `0`..`9`; the script stops if it gets anything else there, because `pg_dump` 14 silently wrote an uncompressed dump for `zstd` |
+| `PGHOST`, `PGPORT`, `PGUSER`, `PGDATABASE` | local socket, `5432`, `postgres`, `postgres` | Standard libpq variables |
+
+Exit codes: `0` all good; `1` at least one database or the roles failed, and old backups were kept; `2` the script could not start (no connection, bad `COMPRESS`, run directory already exists). Passwords come from `~/.pgpass`, never from the script.
+
+A user that is not a superuser needs `pg_read_all_data` and, for every large object, `GRANT SELECT ON LARGE OBJECT`. Without the latter the dump of a database with large objects fails with `permission denied for large object`. `pg_read_all_data` also lets the user read the password hashes in `pg_authid`.
+
+### archive_status.sql
+
+This script returns one row about WAL archiving on the current server.
+
+| Column | Meaning |
+|---|---|
+| `status` | `OK`; `FAILING` when the last failure is newer than the last success; `BEHIND` when more than 10 files wait; `ARCHIVING OFF`; `STANDBY, NOT ARCHIVING` on a standby without `archive_mode = always` |
+| `last_archived_wal`, `since_last_archived` | The last WAL file archived and how long ago |
+| `last_failed_wal`, `last_failed_time` | The last failure. `failed_count` never goes down, so an old failure here is harmless when `status` is `OK` |
+| `waiting_to_archive`, `oldest_waiting_for` | WAL files with a `.ready` status file, and the age of the oldest |
+| `current_wal`, `wal_files`, `pg_wal_size` | The WAL file being written and the size of `pg_wal`, to compare with `max_wal_size` |
+
+After an archiving failure is fixed, the archiver may wait about a minute before it retries; in testing it caught up 55 seconds after the fix. Needs a superuser or `pg_monitor`. Works on PostgreSQL 14 and later (`archive_library` is read when it exists).
+
+### recovery_status.sql
+
+This script returns one row about recovery on the current server.
+
+| Column | Meaning |
+|---|---|
+| `mode` | `primary (not in recovery)`, `standby` (`primary_conninfo` set) or `archive recovery` (point-in-time recovery from the archive) |
+| `replay` | `not paused`, `pause requested` or `paused` |
+| `timeline` | Goes up by one each time a recovery ends or a standby is promoted |
+| `replayed_lsn`, `last_replayed_commit`, `behind_now_by` | How far replay has got, and how old the last replayed commit is |
+| `recovery_target`, `target_action`, `target_inclusive` | The `recovery_target_*` settings, when one is set |
+| `next_step` | What to do now, e.g. `paused at the target: check the data, then SELECT pg_wal_replay_resume(); to end recovery` |
+
+After the recovery ends the `recovery_target_*` settings are still in the configuration. Without `recovery.signal` they were ignored at the next restart; the script reminds you to remove them.
+
+---
+
 ## Testing
 
 `general_dbcheck.sql`, `grant_default_privileges.sql` and `check_all_privs_of_user.sql` were tested on PostgreSQL 16.16 and 17.12 in Docker, on scenarios built to make every section return rows:
@@ -646,5 +707,9 @@ pg_repack itself skips a table that has an invalid index, prints only a warning 
   - **`bloat_measure.sql`:** both modes, before and after VACUUM, on a table with a GIN index. Run as a superuser, a `pg_stat_scan_tables` member and a user with neither.
   - **`vacuum_horizon_blockers.sql`:** idle and active sessions in `READ COMMITTED` and `REPEATABLE READ`, a prepared transaction, a logical slot and a physical slot with a stopped standby. Also standbys with `hot_standby_feedback` on a slot and without one. Each holder was also checked with `VACUUM (VERBOSE)` to see whether it really kept dead rows.
   - **`reclaim_leftovers.sql`:** an interrupted `REINDEX TABLE CONCURRENTLY`, a failed `CREATE UNIQUE INDEX CONCURRENTLY` and a `pg_repack` killed with `kill -9`. Every suggested fix was run, and the script then returned no rows.
+- **Backup and restore:** on PostgreSQL 17.12, and the three scripts also on 14.x.
+  - **`pg_dump_backup.sh`:** a normal run including a database name with a space, retention with backups 10 days old, a stopped server, a `pg_read_all_data` user with and without large object grants, `COMPRESS=zstd` and `COMPRESS=6` with `pg_dump` 14, and two runs in the same second. Each dump was restored and its row counts, sequence values, large objects and owners compared.
+  - **`archive_status.sql`:** healthy archiving, an archive directory that could not be written while 2 million rows were inserted, and the recovery after the fix. Run as a superuser, a `pg_monitor` member and a user with neither.
+  - **`recovery_status.sql`:** on a primary, during replay, paused at a recovery target, after `pg_wal_replay_resume()`, after a restart with the targets still set, and on a streaming standby with replay running and paused.
 
 The Query Store scripts were run against a table that mimics `qs_view`, not on Azure. `querystore_top_queries.sql` and `compare_between_two_timeline_with_query_ids.sql` were checked on 24 hours of mock data with one query per profile, a system query and a second database. Every total, rate and percentage matched the values computed by hand. The totals also matched the three scripts it replaces: `approx_cpu_calc.sql`, `cpu_disk_check.sql` and `cpu_check_with_tsi.sql`.
