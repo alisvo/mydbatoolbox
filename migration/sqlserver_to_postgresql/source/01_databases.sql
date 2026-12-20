@@ -1,0 +1,30 @@
+SET NOCOUNT ON;
+GO
+
+CREATE DATABASE ExcoShop COLLATE Turkish_CI_AS;
+GO
+CREATE DATABASE ExcoShopLatin COLLATE SQL_Latin1_General_CP1_CI_AS;
+GO
+
+CREATE LOGIN exco_app WITH PASSWORD = '$(AppPassword)', CHECK_POLICY = OFF, DEFAULT_DATABASE = ExcoShop;
+CREATE LOGIN exco_report WITH PASSWORD = '$(AppPassword)', CHECK_POLICY = OFF, DEFAULT_DATABASE = ExcoShop;
+GO
+
+USE ExcoShop;
+GO
+
+CREATE SCHEMA Sales;
+GO
+CREATE SCHEMA Inventory;
+GO
+CREATE SCHEMA HR;
+GO
+
+CREATE USER exco_app FOR LOGIN exco_app;
+CREATE USER exco_report FOR LOGIN exco_report;
+CREATE ROLE ExcoRead;
+CREATE ROLE ExcoWrite;
+ALTER ROLE ExcoRead ADD MEMBER exco_report;
+ALTER ROLE ExcoWrite ADD MEMBER exco_app;
+ALTER ROLE ExcoRead ADD MEMBER exco_app;
+GO
