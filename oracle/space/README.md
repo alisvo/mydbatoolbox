@@ -20,6 +20,6 @@ sqlplus -s / as sysdba @datafile_resize_check.sql <PDB> <TABLESPACE veya %>
 ```
 
 Notlar:
-- `table_space_usage.sql` ASSM'li tablespace ister (`DBMS_SPACE.SPACE_USAGE`). Partition'lı tablolarda denenmedi.
+- `table_space_usage.sql` ASSM'li tablespace ister (`DBMS_SPACE.SPACE_USAGE`). Partition'lı tablolarda denenmedi. Partition'lı tablolar için: [../partitioning/](../partitioning/README.md).
 - `table_space_usage.sql`, LOB'lu tablolarda bütün satırların LOB uzunluğunu okur. Büyük tablolarda yoğun olmayan bir saatte çalıştırın.
 - `datafile_resize_check.sql`, `DBA_EXTENTS`'i okur; çok extent'li veritabanlarında yavaş olabilir.
