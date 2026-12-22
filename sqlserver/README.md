@@ -14,8 +14,13 @@ The scripts carry no comments; this file explains what they do, how to run them 
 | [operations/shrink_file_in_steps.sql](operations/shrink_file_in_steps.sql) | Shrinks one file in steps, reports the real size after each step and stops when it makes no progress |
 | [operations/index_maintenance_after_shrink.sql](operations/index_maintenance_after_shrink.sql) | Edition-aware index maintenance of the current database: online (resumable) rebuild or reorganize |
 | [operations/failoversteps.md](operations/failoversteps.md) | Runbook: planned manual failover of an Always On availability group with T-SQL |
+| [partitioning/partitioning_runbook.md](partitioning/partitioning_runbook.md) | Runbook (in Turkish): what partitioning is, when it helps, why partition elimination silently fails, converting a large table offline and online, and daily maintenance, with measured time, log, disk and locking |
+| [partitioning/partition_candidates.sql](partitioning/partition_candidates.sql) | Large regular tables with what matters for partitioning them: date columns, clustered key, primary key, incoming foreign keys |
+| [partitioning/partition_overview.sql](partitioning/partition_overview.sql) | Partitioned tables, and every partition with its boundaries, rows, size, compression and filegroup |
+| [partitioning/partition_problems.sql](partitioning/partition_problems.sql) | Boundaries running out, rows in the last partition, non-aligned indexes |
+| [partitioning/create_future_partitions.sql](partitioning/create_future_partitions.sql) | Generates the commands that add the next boundaries to a date-partitioned table |
 
-All scripts run in SSMS or Azure Data Studio, or with `sqlcmd -i <file>`. The scripts in `tuning/` only read, apart from creating temporary tables, and they never execute the commands they generate. The two scripts in `operations/` **do** change the database: one shrinks a file, the other rebuilds and reorganizes indexes.
+All scripts run in SSMS or Azure Data Studio, or with `sqlcmd -i <file>`. The scripts in `tuning/` and `partitioning/` only read, apart from creating temporary tables, and they never execute the commands they generate. The two scripts in `operations/` **do** change the database: one shrinks a file, the other rebuilds and reorganizes indexes.
 
 ---
 
@@ -181,6 +186,40 @@ A stopped resumable rebuild stays paused and holds resources; the runbook shows 
 
 ---
 
+## Partitioning
+
+The scripts in `partitioning/` find tables worth partitioning and watch the ones that already are. How to convert an existing table, offline or online, and how to maintain it is in the runbook [partitioning/partitioning_runbook.md](partitioning/partitioning_runbook.md) (in Turkish). Run them in the database you want to check. They need SQL Server 2017 or later (`STRING_AGG`).
+
+### partition_candidates.sql
+
+Lists regular tables of at least `@MinSizeMB` (`1024`), largest first. Size alone is not a reason to partition; the other columns help decide.
+
+- **`inserts`, `deletes`:** from `sys.dm_db_index_operational_stats`, which is cleared when the table's metadata leaves the cache or the instance restarts. Regular bulk deletes of old rows are the strongest reason to partition.
+- **`clustered_key`, `primary_key`:** when they are the same, the online conversion with `ONLINE = ON` is expensive. The runbook explains the alternative.
+- **`other_unique_indexes`:** each must include the partition column, or stay non-aligned and block `SWITCH`.
+- **`referenced_by`:** tables with a foreign key to this one. They block dropping the primary key, `TRUNCATE` and `SWITCH` out.
+
+### partition_overview.sql
+
+Two result sets: one row per partitioned table, then one row per partition. Set `@TableName` (e.g. `N'dbo.orders'`) to see one table. `rule_applied` shows which side a boundary value belongs to.
+
+### partition_problems.sql
+
+| Problem | Meaning |
+|---|---|
+| `boundaries run out` | The last boundary is less than `@MinAheadDays` (`45`) away. Checked for date and time types |
+| `last partition holds data` | Not an error by itself. Rows at or after the next boundary are moved when it is added, and the table is blocked meanwhile |
+| `index not aligned` | `SWITCH` and `TRUNCATE ... WITH (PARTITIONS)` fail while this index exists. Expected if you kept a unique index on purpose |
+
+### create_future_partitions.sql
+
+Prints the commands and changes nothing. Review the output, then run it. It continues from the last boundary. Settings: `@TableName`, `@Step` (`DAY`, `MONTH` or `YEAR`) and `@Ahead` (how many steps).
+
+- `NEXT USED` is set for every partition scheme that uses the function, to the filegroup of its last partition. Without it `SPLIT` does nothing.
+- A `SPLIT` affects **every table** that uses the function.
+- The output starts with a warning when the last partition already holds rows.
+- Only `RANGE RIGHT` functions on `date`, `datetime`, `datetime2` or `smalldatetime` are supported; anything else raises an error.
+
 ## Testing
 
 Tested on SQL Server 2019 Developer (CU32) and SQL Server 2022 Standard (CU27) in Docker. The scenario had a fragmented table with a LOB column, foreign keys, constraints, a trigger and statistics, a partitioned table, a columnstore table with deleted rows, a Query Store workload and a nearly empty 1 GB database. Every script ran without errors on both, and the generated REBUILD, REORGANIZE and SHRINKFILE commands were executed successfully.
@@ -197,3 +236,11 @@ The two `operations/` scripts were tested on SQL Server 2019, 2022 and 2025 Deve
 - **Stepwise shrink:** a target above, at and below the used space, a wrong file name, and SQL Server 2019 without `WAIT_AT_LOW_PRIORITY`. The old loop in the runbook reported "Shrunk to 60 MB" for a file that stayed at 106 MB.
 - **`WAIT_AT_LOW_PRIORITY` on `DBCC SHRINKFILE`:** with an open transaction holding locks on the tables being moved, the shrink waited in `LCK_M_BU` until the transaction ended (over a minute), without giving up.
 - **Failover runbook:** the queries were run on 2019, 2022 and 2025 without an availability group, to check their syntax. The failover itself needs a Windows cluster and was not tested.
+
+The partitioning runbook and scripts were tested in Docker on SQL Server 2019, 2022 and 2025 Developer and 2025 Standard Developer:
+
+- **Runbook:** every SQL block was extracted from the file and run on all four. On Standard only the blocks with `ONLINE = ON` failed, as documented (`Msg 1712`).
+- **Conversions:** a 10-million-row table on 2022 under a steady load of reads, inserts, updates and deletes. After the trigger-based conversion both tables were compared row by row before the switch, and again afterwards with the reverse trigger.
+- **Backfill races:** deletes during a running batch, with `READ_COMMITTED_SNAPSHOT` off and on, and a deadlock with a multi-row transaction.
+- **Partition elimination:** five column types against literals, typed and mistyped variables and date functions, on 2019, 2022 and 2025 with the same result.
+- **Scripts:** a schema with `RANGE LEFT` and `RANGE RIGHT`, integer and `datetime` functions, names with spaces, non-aligned indexes and an expired boundary. The generated commands were run.
