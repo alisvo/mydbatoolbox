@@ -33,6 +33,11 @@ The scripts carry no comments; this file explains what they do, how to run them 
 | [backup/archive_status.sql](backup/archive_status.sql) | Whether WAL archiving works, how many WAL files wait to be archived and the size of `pg_wal` |
 | [backup/recovery_status.sql](backup/recovery_status.sql) | During a point-in-time recovery or on a standby: replay position, recovery target, pause state and the next step |
 | [problems/pg_errors_quick_guide.md](problems/pg_errors_quick_guide.md) | Quick guide (in Turkish) to common PostgreSQL errors: the exact message, what the server log adds, where to look and the fix |
+| [partitioning/partitioning_runbook.md](partitioning/partitioning_runbook.md) | Runbook (in Turkish): what partitioning is, when it helps, converting a large table offline and online, and daily maintenance, with measured time, WAL, disk and locking |
+| [partitioning/partition_candidates.sql](partitioning/partition_candidates.sql) | Large regular tables with what matters for partitioning them: date columns, primary key, incoming foreign keys |
+| [partitioning/partition_overview.sql](partitioning/partition_overview.sql) | Partitioned tables with key, partition count, size and first and last bound |
+| [partitioning/partition_problems.sql](partitioning/partition_problems.sql) | Partitions running out, rows in the default partition, interrupted detaches, invalid parent indexes, missing parent statistics |
+| [partitioning/create_future_partitions.sql](partitioning/create_future_partitions.sql) | Generates the commands that add the next partitions to a date-partitioned table |
 
 The other files in this folder are not documented here yet.
 
@@ -689,6 +694,45 @@ After the recovery ends the `recovery_target_*` settings are still in the config
 
 ---
 
+## Partitioning
+
+The scripts in `partitioning/` find tables worth partitioning and watch the ones that already are. How to convert an existing table, offline or online, and how to maintain it is in the runbook [partitioning/partitioning_runbook.md](partitioning/partitioning_runbook.md) (in Turkish). All scripts are read-only and run in the current database.
+
+### partition_candidates.sql
+
+Lists regular tables of at least `min_size_mb` (`1024`), largest first. Size alone is not a reason to partition; the other columns help decide.
+
+- **`time_columns`:** date and timestamp columns with their `correlation`. A value near 1 means rows arrive in date order, typical of log and transaction tables.
+- **`inserts`, `deletes`:** counted since the last statistics reset. Regular bulk deletes of old rows are the strongest reason to partition.
+- **`primary_key`, `other_unique_indexes`:** all of them must include the partition key after the conversion.
+- **`referenced_by`:** tables with a foreign key to this one. They need the partition key column too.
+
+### partition_overview.sql
+
+One row per partitioned table; sub-partitioned tables get their own row. `first_from` and `last_to` are filled only for `RANGE` partitioning on a single quoted value such as a date. `est_rows` comes from the last `ANALYZE` or `VACUUM` of each partition; partitions never analyzed count as zero.
+
+### partition_problems.sql
+
+Returns no rows when all is well, so it suits a daily check. Settings: `min_ahead` (`45 days`) and `max_analyze_age` (`30 days`).
+
+| Problem | Meaning |
+|---|---|
+| `partitions run out` | The last partition ends within `min_ahead`. Checked for `RANGE` on a single date or timestamp column |
+| `default partition holds data` | Rows fell outside every range. They block adding a partition for that range |
+| `interrupted DETACH CONCURRENTLY` | The partition's rows are no longer visible through the parent until the detach is finalized |
+| `invalid index on parent` | The index is missing on the listed partitions |
+| `parent statistics missing or old` | Autovacuum does not analyze the parent. Based on `last_analyze`, which is also empty after a statistics reset |
+
+### create_future_partitions.sql
+
+Prints the commands and changes nothing. Review the output, then run it. It continues from the last existing bound. Settings: `table_name`, `step` (`1 month`), `ahead` (`6 months`) and `time_zone`.
+
+- **`step`** must match the existing partitions. The names follow it: `_pYYYY`, `_pYYYYMM`, `_pYYYYMMDD`.
+- **`time_zone`** matters for `timestamptz` keys. Use the zone in which the existing bounds fall on midnight.
+- Partitions are created as separate tables and then attached, because `CREATE TABLE ... PARTITION OF` blocks reads and writes on the parent while it waits for its lock.
+- With a default partition, `ATTACH` locks and scans it, and fails if it holds rows of the new range.
+- Only `RANGE` partitioning on a single `date`, `timestamp` or `timestamptz` column is supported. For other tables the output is empty.
+
 ## Testing
 
 `general_dbcheck.sql`, `grant_default_privileges.sql` and `check_all_privs_of_user.sql` were tested on PostgreSQL 16.16 and 17.12 in Docker, on scenarios built to make every section return rows:
@@ -713,5 +757,9 @@ After the recovery ends the `recovery_target_*` settings are still in the config
   - **`archive_status.sql`:** healthy archiving, an archive directory that could not be written while 2 million rows were inserted, and the recovery after the fix. Run as a superuser, a `pg_monitor` member and a user with neither.
   - **`recovery_status.sql`:** on a primary, during replay, paused at a recovery target, after `pg_wal_replay_resume()`, after a restart with the targets still set, and on a streaming standby with replay running and paused.
 - **Error guide:** every message in [problems/pg_errors_quick_guide.md](problems/pg_errors_quick_guide.md) was produced on PostgreSQL 17.12 in Docker, including a full tablespace disk, a full `pg_wal` disk with a server crash, a lost replication slot with its standby, standby query conflicts and a backend killed with `kill -9`. Each fix in the guide was applied and checked.
+- **Partitioning:** measured on PostgreSQL 17.12; every SQL block of the runbook was extracted from the file and run, as were the four scripts, also on 14.x, 16.x and 18.x. pg_partman was tested on 17.12 only.
+  - **Conversions:** a 10-million-row table under a steady `pgbench` load of reads, inserts, updates and deletes. After the trigger-based conversion, row counts and hashes of both tables matched before the switch, and again afterwards with the reverse trigger. The rollback steps were run too.
+  - **`partition_problems.sql`:** a database with every problem present at once, including quoted names, daily, integer, hash, list, expression and sub-partitioned tables.
+  - **`create_future_partitions.sql`:** monthly, daily and yearly steps on `timestamptz` and `date` keys, in UTC and `Europe/Istanbul`. The generated commands were run.
 
 The Query Store scripts were run against a table that mimics `qs_view`, not on Azure. `querystore_top_queries.sql` and `compare_between_two_timeline_with_query_ids.sql` were checked on 24 hours of mock data with one query per profile, a system query and a second database. Every total, rate and percentage matched the values computed by hand. The totals also matched the three scripts it replaces: `approx_cpu_calc.sql`, `cpu_disk_check.sql` and `cpu_check_with_tsi.sql`.

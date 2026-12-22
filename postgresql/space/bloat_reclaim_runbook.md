@@ -359,7 +359,7 @@ HOT oranı [tuning/table_statistics_query.sql](../tuning/table_statistics_query.
 | Partition'sız tabloda `DELETE` (1 milyon satır) + `VACUUM` | 0,45 sn + 0,35 sn | 162,5 MB | Önce de sonra da 331,7 MB |
 | `ALTER TABLE ... DETACH PARTITION` + `DROP TABLE` | 15 ms | 0,06 MB | 114,3 MB anında boşaldı |
 
-Belli bir yaştan eski veriyi düzenli silen tablolar (log, olay, hareket) partition'a en uygun adaylardır.
+Belli bir yaştan eski veriyi düzenli silen tablolar (log, olay, hareket) partition'a en uygun adaylardır. Mevcut bir tabloyu dönüştürmek için: [partitioning/partitioning_runbook.md](../partitioning/partitioning_runbook.md).
 
 ---
 
