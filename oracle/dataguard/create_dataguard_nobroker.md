@@ -1,5 +1,7 @@
 # Oracle 19c Data Guard Setup Guide (Physical Standby, No Broker)
 
+> **New to Data Guard, or planning to use the broker?** Follow [create_dataguard_with_broker.md](create_dataguard_with_broker.md) instead (in Turkish). It explains every step.
+
 > **Environment:** Oracle Linux 8 | Oracle Database 19.28.0.0.0 | Non-CDB | Filesystem Storage
 
 ---
