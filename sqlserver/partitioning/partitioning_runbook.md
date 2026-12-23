@@ -1,29 +1,81 @@
-# SQL Server partitioning: büyük tabloyu offline ve online bölmek
+# SQL Server partitioning: büyük bir tabloyu parçalara bölmek
 
-Partitioning nedir, ne zaman işe yarar, çalışan büyük bir tablo kesintili ya da kesintisiz nasıl partition'lı hale getirilir ve sonrasında nasıl yönetilir.
+Bu doküman büyük bir tabloyu nasıl parçalara böleceğinizi (partitioning) anlatır. Sonunda şunları yapabiliyor olacaksınız:
 
-Dönüşüm ve sorgu rakamları Docker'da SQL Server 2022 Developer üzerinde ölçüldü. Buradaki bütün SQL blokları küçük bir kopyayla 2019, 2022 ve 2025'te çalıştırıldı; 2025'te Standard özellik kümesiyle de denendi.
+- Bir tabloyu bölmenin **işe yarayıp yaramayacağına** karar vermek
+- Çalışan bir tabloyu **kesintili** ya da **kesintisiz** olarak bölmek
+- Bölünmüş tablonun **günlük bakımını** yapmak
 
-- **Test tablosu:** `dbo.orders`, 10 milyon satır, iki yıllık veri, 878 MB tablo, 381 MB index. Clustered primary key `id`.
-- **Yük:** dönüşüm sırasında tabloya saniyede 300 okuma ve 300 yazma (`INSERT`, `UPDATE`, `DELETE`) gönderildi. Recovery model `FULL`.
-- Süreler bir dizüstü bilgisayara ait. Kendi sunucunuzda mutlak değerler değişir; yöntemler arasındaki fark yol gösterir.
+Daha önce hiç partitioning kullanmamış olabilirsiniz. Önce kavramları, sonra adımları göreceksiniz. Her adımda ne yaptığımızı ve neden yaptığımızı okuyacak, ardından komutu çalıştıracaksınız.
 
-**Nereden başlamalı?**
+> Dönüşüm ve sorgu süreleri SQL Server 2022 Developer üzerinde, bir dizüstü bilgisayarda ölçüldü. Bütün SQL blokları 2019, 2022 ve 2025'te çalıştırıldı; 2025'te Standard özellik kümesiyle de denendi. Sizin sunucunuzda süreler farklı çıkar. Yöntemler arasındaki fark ise yol gösterir.
 
-| İhtiyacınız | Bölüm |
+### Nereden başlamalı?
+
+| Durumunuz | Okuyun |
 |---|---|
-| Partitioning'i hiç bilmiyorum | [1](#1-partitioning-nedir), [2](#2-ne-zaman-işe-yarar) |
+| Partitioning'i hiç bilmiyorum | [Büyük resim](#büyük-resim), [1](#1-partitioning-nedir), [2](#2-ne-zaman-işe-yarar) |
 | Mevcut tabloyu böleceğim | [3](#3-başlamadan-önce), sonra [4](#4-hangi-yöntem) |
-| Tablo zaten partition'lı, bakımını yapacağım | [8](#8-günlük-bakım) |
+| Tablo zaten bölünmüş, bakımını yapacağım | [8](#8-günlük-bakım) |
+| Sorgum bölünmüş tabloda yavaş | [2.1](#21-elimination-neden-çalışmıyor) |
 | Bir hata aldım | [9](#9-sık-görülen-hatalar) |
+
+---
+
+## Büyük resim
+
+Bütün faturalarınızı tek bir dev klasörde tuttuğunuzu düşünün. Bir faturayı bulmak da eski faturaları atmak da zordur. Her ay için ayrı bir klasör açarsanız ikisi de kolaylaşır. Partitioning, tabloya aynı şeyi yapar.
+
+```mermaid
+flowchart LR
+    U([Uygulama]) --> O["dbo.orders<br/>tek tablo gibi görünür"]
+    O --> A[("Partition 1<br/>Ocak öncesi")]
+    O --> B[("Partition 2<br/>Ocak")]
+    O --> C[("Partition 3<br/>Şubat")]
+    O --> D[("Partition 4<br/>Mart ve sonrası")]
+```
+
+Uygulama yine tek bir `orders` tablosu görür. SQL Server her satırı doğru parçaya kendisi koyar.
+
+### Bilmeniz gereken kelimeler
+
+| Kelime | Anlamı |
+|---|---|
+| **Partition** | Tablonun parçalarından her biri. Adı yoktur, numarası vardır |
+| **Partition kolonu** | Satırın hangi parçaya gideceğini belirleyen kolon. Bu dokümanda `order_date` |
+| **Partition function** | Parçaların sınırlarını tanımlayan kural |
+| **Partition scheme** | Her parçanın hangi filegroup'ta duracağını söyleyen kural |
+| **Filegroup** | Veritabanı dosyalarının toplandığı grup. Varsayılanı `[PRIMARY]` |
+| **Partition elimination** | SQL Server'ın, sorguyla ilgisi olmayan parçalara hiç bakmaması |
+| **Clustered index** | Tablonun kendisini sıralı tutan index. Bir tabloda en fazla bir tane olur |
+| **Hizalı (aligned) index** | Tabloyla aynı şekilde bölünmüş index |
+| **`SPLIT` / `MERGE`** | Yeni bir sınır eklemek / bir sınırı kaldırmak |
+| **`SWITCH`** | Bir partition'ı veriyi taşımadan başka bir tabloya geçirmek |
+| **Transaction** | Ya hepsi olan ya hiçbiri olmayan komut grubu |
+| **Log** | Veritabanının her değişikliği yazdığı dosya. Büyük işlemler çok log üretir |
+| **Kilit (lock)** | Bir işlem sürerken başkalarının aynı veride çakışan bir iş yapmasını engeller |
+| **Deadlock** | İki işlemin birbirini beklemesi. SQL Server birini iptal eder ve o işlem hata alır |
+
+### Örnek ortam
+
+Dokümandaki bütün komutlar bu isimleri kullanır. Kendi tablonuzun adını, kolonlarını ve tarihlerini yazmayı unutmayın.
+
+| | |
+|---|---|
+| Bölünecek tablo | `dbo.orders`: `id`, `customer_id`, `order_date`, `status`, `amount`, `note` |
+| Clustered primary key | `PK_orders`, `id` üzerinde |
+| Diğer index'ler | `IX_orders_customer`, `IX_orders_date` |
+| Bağlı olduğu tablo | `dbo.customers` (`customer_id` için foreign key) |
+| Partition kolonu | `order_date`, tipi `datetime2(3)` |
+| Bölme şekli | Her ay ayrı partition |
+| Test verisi | 10 milyon satır, iki yıllık; 878 MB tablo ve 381 MB index |
+| Test sırasındaki yük | Saniyede 300 okuma ve 300 yazma (`INSERT`, `UPDATE`, `DELETE`). Recovery model `FULL` |
 
 ---
 
 ## 1. Partitioning nedir?
 
-Bütün faturaları tek bir dev klasöre koymak yerine her ay için ayrı klasör açmak gibidir. Uygulama yine tek bir `orders` tablosu görür; SQL Server satırı doğru klasöre kendisi koyar.
-
-Üç parçadan oluşur:
+SQL Server'da bölünmüş bir tablo üç parçadan oluşur. Klasör benzetmesiyle:
 
 | Parça | Görevi | Benzetme |
 |---|---|---|
@@ -31,13 +83,15 @@ Bütün faturaları tek bir dev klasöre koymak yerine her ay için ayrı klasö
 | **Partition scheme** | Her partition'ın hangi filegroup'ta duracağını söyler | Klasörlerin hangi dolapta durduğu |
 | **Tablo ya da index** | Bir scheme üzerinde, bir kolona göre oluşturulur | Faturaların kendisi |
 
+Bunları sırayla oluşturursunuz: önce kural, sonra dolap, en son tablo.
+
 ```sql
 CREATE PARTITION FUNCTION pf_demo (date) AS RANGE RIGHT FOR VALUES ('20260101', '20260201', '20260301');
 CREATE PARTITION SCHEME ps_demo AS PARTITION pf_demo ALL TO ([PRIMARY]);
 CREATE TABLE dbo.demo (id int NOT NULL, d date NOT NULL) ON ps_demo (d);
 ```
 
-Üç sınır, dört partition demektir:
+Bu örnekte üç sınır var. Üç sınır, **dört** partition demektir:
 
 ```
  partition 1   |  partition 2  |  partition 3  |  partition 4
@@ -45,16 +99,19 @@ CREATE TABLE dbo.demo (id int NOT NULL, d date NOT NULL) ON ps_demo (d);
             20260101        20260201        20260301
 ```
 
-- **Tarih için `RANGE RIGHT` kullanın.** Sınır değeri sağdaki partition'a aittir: 1 Şubat, Şubat partition'ına gider. `RANGE LEFT`'te aynı değer Ocak partition'ına düşer.
-- **Aralık dışı satır hata vermez.** Bütün değerler bir partition'a uyar: eski tarihler ilkine, ileri tarihler sonuncusuna, `NULL` ilkine gider. Bu yüzden yeni sınır eklemeyi unutmak sessizce son partition'ı büyütür ([8.2](#82-yeni-partition-eklemek)).
-- **Partition elimination:** sorguda partition kolonu, **doğru veri tipiyle** varsa SQL Server ilgisiz partition'lara bakmaz ([2.1](#21-elimination-neden-çalışmıyor)).
-- **Hizalı (aligned) index:** tabloyla aynı şekilde bölünmüş index. `SWITCH` ve partition bazında `TRUNCATE` için bütün index'ler hizalı olmalıdır.
+**Bilmeniz gereken üç kural:**
+
+- **Tarih için `RANGE RIGHT` kullanın.** Sınır değeri sağdaki partition'a aittir, yani 1 Şubat Şubat partition'ına gider. `RANGE LEFT` yazarsanız aynı satır Ocak partition'ına düşer.
+- **Aralık dışı satır hata vermez.** Eski tarihler ve `NULL` ilk partition'a, ileri tarihler son partition'a gider. Bu rahatlatıcı görünür ama bir tuzaktır: yeni sınır eklemeyi unutursanız son partition sessizce büyür ([8.2](#82-yeni-partition-eklemek)).
+- **Bütün index'leri hizalı tutun.** Partition'ları hızlıca boşaltmak (`TRUNCATE`) ya da taşımak (`SWITCH`) için bu şarttır.
 
 ---
 
 ## 2. Ne zaman işe yarar?
 
-**Asıl kazanç eski veriyi silmektir.** Bir aylık veri (yaklaşık 430.000 satır) kaldırıldı:
+### En büyük kazanç: eski veriyi silmek
+
+Bölünmüş bir tabloda eski bir ayı silmek, satırları tek tek silmek değil, bir klasörü atmaktır. Bir aylık veriyi (yaklaşık 430.000 satır) kaldırdık:
 
 | | Süre | Log |
 |---|---|---|
@@ -62,19 +119,21 @@ CREATE TABLE dbo.demo (id int NOT NULL, d date NOT NULL) ON ps_demo (d);
 | `TRUNCATE TABLE ... WITH (PARTITIONS (n))` | 1 ms'nin altında | 0,004 MB |
 | Partition'ı `SWITCH` ile ayrı tabloya çıkarmak | 1 ms'nin altında | 0,004 MB |
 
-**Sorgular otomatik hızlanmaz.** Aynı veri, tek tablo ve aylık partition'lar:
+### Sorgular kendiliğinden hızlanmaz
 
-| Sorgu | Tek tablo | Partition'lı |
-|---|---|---|
-| Müşterinin son bir aydaki siparişleri | 0,27 ms | **0,06 ms** |
-| Bir ayın toplamı | 80 ms | **15 ms** |
-| Bir ayın toplamı, tarih **yanlış tiple** verilmiş ([2.1](#21-elimination-neden-çalışmıyor)) | 80 ms | 107 ms |
-| `WHERE id = ... AND order_date = ...` | 0,013 ms | 0,013 ms |
-| `WHERE id = ...`, tarih yok | **0,01 ms** | 0,08 ms |
-| Müşterinin bütün siparişleri, tarih yok | **0,37 ms** | 0,60 ms |
-| Bütün tabloyu toplama | **92 ms** | 116 ms |
+Bu en sık yanlış bilinen noktadır. Sorguda partition kolonu **varsa** SQL Server yalnızca ilgili parçaya bakar ve hızlanabilir. **Yoksa** bütün partition'ların index'ine tek tek bakmak zorunda kalır ve yavaşlar.
 
-Sorguda partition kolonu yoksa SQL Server bütün partition'ların index'ine tek tek bakar.
+| Sorgu | Tarih var mı? | Tek tablo | Partition'lı |
+|---|---|---|---|
+| Müşterinin son bir aydaki siparişleri | Var | 0,27 ms | **0,06 ms** |
+| Bir ayın toplamı | Var | 80 ms | **15 ms** |
+| `WHERE id = ... AND order_date = ...` | Var | 0,013 ms | 0,013 ms |
+| Bir ayın toplamı | Var, ama **yanlış tiple** ([2.1](#21-elimination-neden-çalışmıyor)) | **80 ms** | 107 ms |
+| `WHERE id = ...` | Yok | **0,01 ms** | 0,08 ms |
+| Müşterinin bütün siparişleri | Yok | **0,37 ms** | 0,60 ms |
+| Bütün tabloyu toplama | Yok | **92 ms** | 116 ms |
+
+### Karar tablosu
 
 | Partition'layın | Partition'lamayın |
 |---|---|
@@ -84,9 +143,11 @@ Sorguda partition kolonu yoksa SQL Server bütün partition'ların index'ine tek
 
 ### 2.1 Elimination neden çalışmıyor?
 
-Partition'lı tablolarda en sık gözden kaçan konu budur. Karşılaştırdığınız değerin tipi, kolonun tipiyle **birebir aynı** olmalıdır; hassasiyet (`(3)`) dahil. Değilse sorgu doğru sonuç verir ama bütün partition'lara bakar, hata ya da uyarı görünmez.
+**Bu bölümü atlamayın.** Bölünmüş tablolarda en sık gözden kaçan konu budur.
 
-Aynı sorgunun okuduğu partition sayısı (29 partition, istenen veri tek partition'da):
+Kural kısadır: karşılaştırdığınız değerin tipi, kolonun tipiyle **birebir aynı** olmalıdır. Parantez içindeki hassasiyet de (`(3)` gibi) buna dahildir. Aynı değilse sorgu doğru sonuç verir, ama bütün partition'lara bakar. Hata ya da uyarı görmezsiniz; yalnızca yavaşlık görürsünüz.
+
+Aşağıdaki tabloda aynı sorgunun kaç partition okuduğu yazıyor. Tabloda 29 partition var ve aranan veri tek bir partition'da. Yani `1` iyi, **`29`** kötüdür:
 
 | Kolon tipi | `>= '20260601'` | Aynı tipte değişken | `datetime2(7)` değişken | `datetime` değişken |
 |---|---|---|---|---|
@@ -95,7 +156,9 @@ Aynı sorgunun okuduğu partition sayısı (29 partition, istenen veri tek parti
 | `datetime2(0)`, `datetime2(3)` | **29** | 1 | **29** | **29** |
 | `datetime2(7)` | 1 | 1 | 1 | **29** |
 
-Sonuç 2019, 2022 ve 2025'te aynıydı. Fonksiyonlarda da kural değişmez:
+Örneğin üçüncü satır şunu söyler: kolonunuz `datetime2(3)` ise tarihi metin olarak (`'20260601'`) yazmak bile elimination'ı bozar. Sonuç 2019, 2022 ve 2025'te aynıydı.
+
+Fonksiyonlarda da kural değişmez:
 
 | Koşul (kolon `datetime2(3)`) | Elimination |
 |---|---|
@@ -105,35 +168,63 @@ Sonuç 2019, 2022 ve 2025'te aynıydı. Fonksiyonlarda da kural değişmez:
 | `order_date >= DATEADD(day, -7, GETDATE())` | **Yok** |
 | `CAST(order_date AS date) = '20260601'` | **Yok** |
 
-**Ne yapmalı:**
-- Prosedür ve uygulama parametrelerini kolonla aynı tipte tanımlayın.
-- Yeni tablo tasarlıyorsanız `date` ya da `datetime2(7)` seçin; metinle yazılan tarihler bu tiplerde sorun çıkarmadı.
-- Gerçek execution plan'da `Actual Partition Count` değerini kontrol edin.
+**Ne yapmalı?**
+
+1. Prosedür ve uygulama parametrelerini **kolonla aynı tipte** tanımlayın.
+2. Değer bir fonksiyondan geliyorsa sonucu `CAST` ile kolonun tipine çevirin. Kolonun kendisini `CAST` içine almayın.
+3. Yeni bir tablo tasarlıyorsanız `date` ya da `datetime2(7)` seçin. Metin olarak yazılan tarihler bu tiplerde sorun çıkarmadı.
+
+**Nasıl kontrol edilir?** Sorguyu gerçek execution plan ile çalıştırın ve `Actual Partition Count` değerine bakın. Beklediğinizden büyükse tipleri kontrol edin.
 
 ### 2.2 Edition
+
+Partitioning bütün edition'larda vardır. Fark, index'leri tablo çalışırken yenileyebilmektedir:
 
 | Özellik | Enterprise / Developer | Standard |
 |---|---|---|
 | Partition'lı tablo, `SWITCH`, `SPLIT`, `TRUNCATE ... WITH (PARTITIONS)` | Var | Var |
 | `ONLINE = ON` ile index oluşturma ve rebuild | Var | **Yok** (`Msg 1712`) |
 
-Standard'da kesintisiz dönüşüm için tek yol [Online 2](#7-online-2-trigger-ile-eşitle-arka-planda-doldur)'dir.
+Standard'da kesintisiz dönüşümün tek yolu [Online 2](#7-online-2-trigger-ile-eşitle-arka-planda-doldur)'dir.
 
 ---
 
 ## 3. Başlamadan önce
 
-1. **Primary key değişecek.** Partition'lı bir unique index, partition kolonunu içermek zorundadır: `(id)` yerine `(id, order_date)`.
-   - Veritabanı artık `id`'nin tek başına tekrar etmesini engellemez. Testte aynı `id` iki ayrı aya yazılabildi. `id` `IDENTITY` ise pratikte sorun olmaz.
-   - `id`'nin tekilliği şartsa yalnızca `[PRIMARY]` üzerinde, bölünmemiş bir `UNIQUE` index bırakabilirsiniz. Bedeli: index hizasız olur, `SWITCH` ve partition bazında `TRUNCATE` hata verir.
-2. **Bu tabloya foreign key veren tablolar.**
-   - Primary key, ona bağlı foreign key varken silinemez (`Msg 3725`).
-   - Foreign key ile başvurulan tabloda `TRUNCATE` ve dışarı `SWITCH` çalışmaz. Eski veriyi hızlı silmek istiyorsanız bu foreign key'lerden vazgeçmeniz gerekir.
-3. **Trigger eklenecekse `OUTPUT` kontrolü** (yalnızca Online 2). Uygulama `INSERT ... OUTPUT inserted.id` kullanıyorsa, tabloda trigger varken hata alır (`Msg 334`). Bazı ORM araçları bunu kendiliğinden kullanır; önce test ortamında deneyin.
-4. **Log alanı.** Dönüşüm, tablonun kat kat fazlası log üretebilir ([4](#4-hangi-yöntem)). Log yedeği sıklığını ve disk alanını buna göre ayarlayın; Always On ikincilleri de bu log'u almak zorundadır.
-5. **Yetkiler ve view'lar.** Tablo yerinde dönüştürülürse hiçbir şey değişmez. Yeni tablo + isim değişimi yönteminde view ve prosedürler yeni tabloyu ismiyle bulur, ama tabloya verilmiş `GRANT`'ler ve trigger'lar **taşınmaz**.
+Dönüşümden önce beş şeyi kontrol edin.
 
-Tabloya bağlı nesneler:
+### 3.1 Primary key değişecek
+
+Bölünmüş bir unique index, partition kolonunu **içermek zorundadır**. `(id)` yerine `(id, order_date)` olur.
+
+- **Veritabanı artık `id`'nin tekrar etmesini engellemez.** Testte aynı `id` iki ayrı aya yazılabildi. `id` kolonu `IDENTITY` ise pratikte sorun olmaz.
+- **`id`'nin tek olması şartsa** `[PRIMARY]` üzerinde, bölünmemiş bir `UNIQUE` index bırakabilirsiniz. Bedeli vardır: index hizasız olur, `SWITCH` ve partition bazında `TRUNCATE` hata verir.
+
+### 3.2 Başka tablolar bu tabloya bağlı mı?
+
+Başka bir tablo foreign key ile bu tabloya bağlıysa iki sonucu vardır:
+
+- Primary key silinemez (`Msg 3725`).
+- `TRUNCATE` ve dışarı `SWITCH` çalışmaz. Eski veriyi hızlı silmek istiyorsanız bu foreign key'lerden vazgeçmeniz gerekir.
+
+### 3.3 Uygulama `OUTPUT` kullanıyor mu?
+
+Bu yalnızca Online 2 için önemlidir, çünkü o yöntem tabloya trigger ekler. Uygulama `INSERT ... OUTPUT inserted.id` kullanıyorsa, tabloda trigger varken hata alır (`Msg 334`). Bazı ORM araçları bunu siz fark etmeden yapar. Önce test ortamında deneyin.
+
+### 3.4 Log için yer var mı?
+
+Dönüşüm, tablonun kat kat fazlası log üretebilir. [Bölüm 4](#4-hangi-yöntem)'te ölçülen değerler var. Log yedeği sıklığını ve disk alanını buna göre ayarlayın. Always On kullanıyorsanız ikinciller de bu log'un tamamını almak zorundadır.
+
+### 3.5 Yetki, view ve trigger'lar
+
+- **Tabloyu yerinde dönüştürürseniz** hiçbir şey değişmez.
+- **Yeni tablo + isim değişimi** yönteminde view ve prosedürler yeni tabloyu ismiyle bulur. Ama yetkiler (`GRANT`) ve trigger'lar **taşınmaz**; yeni tabloda tekrar tanımlayın.
+
+### 3.6 Tabloya bağlı nesneleri listeleyin
+
+📍 **SSMS** · yalnızca okur
+
+Aşağıdaki sorgu tabloya bağlı foreign key'leri, trigger'ları, yetkileri, view ve prosedürleri gösterir. Çıktıyı saklayın; dönüşümden sonra bu listeyle kontrol edeceksiniz.
 
 ```sql
 SELECT 'foreign key' AS type, OBJECT_SCHEMA_NAME(parent_object_id) + '.' + OBJECT_NAME(parent_object_id) AS object
@@ -152,6 +243,18 @@ FROM sys.dm_sql_referencing_entities('dbo.orders', 'OBJECT');
 
 ## 4. Hangi yöntem?
 
+```mermaid
+flowchart TD
+    A{"Uygulamayı bir süre<br/>bekletebilir misiniz?"} -- Evet --> B{"Bu sırada okumalar<br/>çalışmalı mı?"}
+    B -- Hayır --> M1["Offline, yerinde<br/>(bölüm 5.1)"]
+    B -- Evet --> M2["Offline, kopyalayarak<br/>(bölüm 5.2)"]
+    A -- Hayır --> C{"Enterprise var ve<br/>clustered index,<br/>primary key değil mi?"}
+    C -- "İkisi de doğru" --> M3["Online 1, kolay yol<br/>(bölüm 6.1)"]
+    C -- "Biri bile yanlış" --> M4["Online 2<br/>(bölüm 7)"]
+```
+
+Aynı tablo üzerinde ölçtüklerimiz:
+
 | | Offline: yerinde | Offline: kopyala | Online 1: `ONLINE = ON` | Online 2: trigger ile eşitle |
 |---|---|---|---|---|
 | Edition | Hepsi | Hepsi | Enterprise | Hepsi |
@@ -164,14 +267,20 @@ FROM sys.dm_sql_referencing_entities('dbo.orders', 'OBJECT');
 | Geri dönüş | Yeniden dönüştürmek gerekir | Eski tablo durur; geçişten sonraki yazmalar onda yoktur | Yeniden dönüştürmek gerekir | Kolay: eski tablo güncel tutulur |
 | Zorluk | Kolay | Kolay | Orta | Zor |
 
-- Log satırı, uygulamanın o süredeki kendi log'unu da içerir. Yerinde yöntemin süresi iki denemede 16 ve 32 sn çıktı; pencerenizi geniş tutun.
-- **Bakım pencereniz varsa:** offline. Okumaların sürmesi ve eski tablonun yedek kalması için kopyalama yöntemini seçin.
-- **Kesinti yok, clustered index primary key:** Online 2. En sık görülen tablo yapısı budur; bu testte `ONLINE = ON` hem daha uzun sürdü hem üç kat fazla log üretti hem de uygulamaya hata verdirdi.
-- **Kesinti yok, Enterprise, clustered index primary key değil:** Online 1'in [kolay yolu](#61-clustered-index-primary-key-değilse).
+**Tabloyu okurken:**
 
-Yöntemi önce verinin bir kopyasında deneyin. Örneklerdeki tablo, kolon ve tarihleri kendinizinkilerle değiştirin.
+- Yerinde yöntemin süresi iki denemede 16 ve 32 sn çıktı. Bakım pencerenizi geniş tutun.
+- Log değerleri, uygulamanın o sürede ürettiği kendi log'unu da içerir.
+- **En sık görülen tablo yapısı, clustered index'in primary key olduğu yapıdır.** Bu yapıda `ONLINE = ON` kötü bir seçim çıktı: daha uzun sürdü, üç kat fazla log üretti ve uygulamaya hata verdirdi. Online 2'yi seçin.
+- Offline yöntemlerde kararsızsanız kopyalamayı seçin. Okumalar sürer, eski tablo da yedek olarak elinizde kalır.
 
-**Her yöntemin ilk adımı aynıdır:** function ve scheme. Bu blok 2025-01-01'den 2027-04-01'e kadar aylık 28 sınır, yani 29 partition oluşturur. Tabloya dokunmaz.
+Yöntemi önce verinin **bir kopyasında** deneyin.
+
+### Ortak ilk adım: function ve scheme
+
+📍 **SSMS** · 🟢 tabloya dokunmaz
+
+Hangi yöntemi seçerseniz seçin önce bölme kuralını oluşturursunuz. Bu blok 2025-01-01'den 2027-04-01'e kadar her ay için bir sınır yazar. Toplam 28 sınır, yani 29 partition olur.
 
 ```sql
 DECLARE @first date = '20250101', @months int = 28;
@@ -186,8 +295,10 @@ EXEC (@sql);
 CREATE PARTITION SCHEME ps_orders AS PARTITION pf_orders ALL TO ([PRIMARY]);
 ```
 
-- Function'ın veri tipi kolonunkiyle **aynı** olmalıdır (`datetime2(3)`).
-- İlk ve son partition boş kalsın diye sınırlar en eski veriden başlar, en yeniden sonra biter.
+**Kendinize uyarlarken:**
+
+- Function'ın veri tipi kolonunuzunkiyle **aynı** olmalıdır. Burada `datetime2(3)`.
+- Sınırlar en eski verinizle başlasın, en yeni verinizden sonra bitsin. Böylece ilk ve son partition boş kalır ve ileride bakım kolay olur.
 
 ---
 
@@ -195,7 +306,9 @@ CREATE PARTITION SCHEME ps_orders AS PARTITION pf_orders ALL TO ([PRIMARY]);
 
 ### 5.1 Yerinde: index'leri partition scheme üzerinde yeniden oluştur
 
-En kısa yol. Tablo işlem boyunca tamamen kilitlidir.
+En kısa yol budur. SQL Server'da tablonun nerede durduğunu clustered index belirler. Onu partition scheme üzerinde yeniden oluşturunca tablo bölünmüş olur.
+
+📍 **SSMS** · 🔴 okuma ve yazma işlem bitene kadar bekler (testte 16–32 sn)
 
 ```sql
 SET XACT_ABORT ON;
@@ -213,12 +326,24 @@ CREATE INDEX IX_orders_date ON dbo.orders (order_date) ON ps_orders (order_date)
 COMMIT;
 ```
 
-- Diğer index'leri **önce** silin. Clustered index değişince hepsi yeniden yazılır; dururlarsa aynı iş iki kez yapılır.
-- `XACT_ABORT ON` sayesinde bir adım hata alırsa hepsi geri alınır ve tablo eski haline döner.
+**Bu blok sırayla ne yapıyor?**
+
+| Sıra | Ne yapılıyor | Neden |
+|---|---|---|
+| 1 | Tablo tamamen kilitlenir | İşlem sırasında kimse yazmasın |
+| 2 | Diğer index'ler silinir | Clustered index değişince hepsi yeniden yazılır. Dururlarsa aynı iş iki kez yapılır |
+| 3 | Primary key silinir, `(id, order_date)` olarak yeniden oluşturulur | Tablo bu adımda bölünür |
+| 4 | Diğer index'ler aynı scheme üzerinde oluşturulur | Hizalı olsunlar |
+
+Bir adım hata alırsa `XACT_ABORT ON` sayesinde hepsi geri alınır ve tablo eski haline döner.
 
 ### 5.2 Kopyalayarak: okumalar açık kalır
 
-Yeni tablo doldurulurken yalnızca yazmalar bekler. Eski tablo yedek olarak elde kalır.
+Bu yöntemde yeni bir tablo doldurulur, sonra isimler değişir. Yalnızca yazmalar bekler. Eski tablo yedek olarak elinizde kalır.
+
+**Adım 1 — Boş tabloyu oluşturun**
+
+📍 **SSMS** · 🟢 uygulama çalışmaya devam eder
 
 ```sql
 CREATE TABLE dbo.orders_new (
@@ -233,6 +358,14 @@ CREATE TABLE dbo.orders_new (
 ALTER TABLE dbo.orders_new WITH CHECK ADD CONSTRAINT FK_orders_new_customers
   FOREIGN KEY (customer_id) REFERENCES dbo.customers (id);
 ```
+
+> **Foreign key'i neden şimdi ekliyoruz?** 2. adımdaki transaction'ın içinde eklediğimizde `Msg 1222` (lock timeout) aldık ve her şey geri alındı. Foreign key, `customers` tablosunda kilit ister. O kilidi ise bizim beklettiğimiz `INSERT`'ler tutar.
+
+**Adım 2 — Kopyalayın ve isimleri değiştirin**
+
+📍 **SSMS** · 🔴 yazmalar işlem bitene kadar bekler (testte 22–23 sn)
+
+Uygulamanızda sorgu zaman aşımı varsa önce uygulamayı durdurun. Sonra bloğun tamamını çalıştırın:
 
 ```sql
 SET XACT_ABORT ON;
@@ -255,19 +388,35 @@ EXEC sp_rename 'dbo.orders_new', 'orders';
 COMMIT;
 ```
 
-- **Foreign key'i kopyalamadan önce, boş tabloya ekleyin.** Transaction içinde eklenince testte `Msg 1222` (lock timeout) ile her şey geri alındı: foreign key `customers` tablosunda kilit ister, o kilidi de bizim beklettiğimiz `INSERT`'ler tutar.
-- Bekleyen yazmalar `COMMIT`'ten sonra yeni tabloya gitti, hiçbiri hata almadı. Uygulamanızda sorgu zaman aşımı varsa önce uygulamayı durdurun.
-- Yetkileri yeni tabloya verin. Birkaç gün sonra `DROP TABLE dbo.orders_old;` ile yeri geri alın.
+| Sıra | Ne yapılıyor | Neden |
+|---|---|---|
+| 1 | Tabloya paylaşımlı kilit konur | Yazmalar dursun, okumalar sürsün |
+| 2 | Satırlar kopyalanır. `IDENTITY_INSERT ON`, `id` değerlerini aynen korur | Eski `id`'ler değişmesin |
+| 3 | Index'ler oluşturulur | Hizalı olsunlar |
+| 4 | `CHECKIDENT`, `id` sayacını kaldığı yere getirir | Yeni `id`'ler eskilerle çakışmasın |
+| 5 | İsimler değiştirilir | Uygulama yeni tabloyu kullansın |
+
+Bekleyen yazmalar `COMMIT`'ten sonra yeni tabloya gitti, hiçbiri hata almadı.
+
+**Adım 3 — Bitirin**
+
+1. Yetkileri yeni tabloya verin.
+2. [Kontrol listesini](#10-dönüşüm-sonrası-kontrol-listesi) uygulayın.
+3. Birkaç gün sonra eski tabloyu silip yeri geri alın: `DROP TABLE dbo.orders_old;`
 
 ---
 
 ## 6. Online 1: `ONLINE = ON` ile yerinde
 
-Enterprise ya da Developer gerekir.
+`ONLINE = ON`, index oluşturulurken tablonun kullanılmaya devam etmesini sağlar. **Enterprise ya da Developer** edition gerekir.
+
+Önce tablonuzun hangi durumda olduğuna bakın: clustered index primary key'in kendisi mi, yoksa ayrı bir index mi?
 
 ### 6.1 Clustered index primary key değilse
 
-Kolay durum. Clustered index `order_date` üzerinde, primary key ayrı ve nonclustered ise her index tek komutla taşınır:
+Kolay durum budur. Örneğin clustered index `order_date` üzerindedir, primary key ise ayrı ve nonclustered'dır. Her index tek komutla taşınır:
+
+📍 **SSMS** · 🟢 uygulama çalışır, başta ve sonda kısa bekleme olur
 
 ```sql
 CREATE CLUSTERED INDEX CIX_orders ON dbo.orders (order_date)
@@ -276,13 +425,17 @@ CREATE INDEX IX_orders_customer ON dbo.orders (customer_id)
   WITH (DROP_EXISTING = ON, ONLINE = ON) ON ps_orders (order_date);
 ```
 
-Testte 46 sn sürdü, 7,9 GB log üretti ve uygulama hata almadı. En uzun yazma 5,2 sn bekledi: online işlem başta ve sonda kısa bir kilit alır, o sırada kuyruk oluşabilir.
+Testte 46 sn sürdü ve 7,9 GB log üretti. Uygulama hata almadı. En uzun yazma 5,2 sn bekledi, çünkü online işlem başta ve sonda kısa bir kilit alır ve o sırada kuyruk oluşabilir.
 
-Primary key `[PRIMARY]` üzerinde, `id` tek başına unique olarak kalabilir; ama hizasızdır ([3](#3-başlamadan-önce)).
+Primary key `[PRIMARY]` üzerinde, yalnızca `id` ile kalabilir. Ama hizasızdır; bunun bedeli [3.1](#31-primary-key-değişecek)'de anlatılıyor.
 
 ### 6.2 Clustered index primary key ise
 
-Primary key'in kolonları `DROP_EXISTING` ile değiştirilemez (`Msg 1907`). Constraint'i silip yeniden oluşturmak gerekir. Arada `id` ile aramalar yavaşlamasın diye önce geçici bir index oluşturulur:
+> ⚠️ Bu yol çalışır ama önermiyoruz. Testte 5 dakika sürdü, 18,7 GB log üretti ve uygulamanın 61 `DELETE` komutu deadlock hatası (`Msg 1205`) aldı. En uzun yazma 6 sn sürdü. Uygulamanız deadlock'ta yeniden denemiyorsa kullanmayın. Yerine: [Online 2](#7-online-2-trigger-ile-eşitle-arka-planda-doldur).
+
+Primary key'in kolonları tek komutla değiştirilemez (`Msg 1907`). Silip yeniden oluşturmak gerekir. Arada `id` ile aramalar yavaşlamasın diye önce geçici bir index oluşturulur:
+
+📍 **SSMS** · 🟡 uygulama çalışır, bazı komutlar bekler ya da hata alır
 
 ```sql
 CREATE UNIQUE INDEX UX_orders_tmp ON dbo.orders (id, order_date) WITH (ONLINE = ON) ON ps_orders (order_date);
@@ -300,30 +453,52 @@ CREATE INDEX IX_orders_date ON dbo.orders (order_date)
 DROP INDEX UX_orders_tmp ON dbo.orders;
 ```
 
-- Testte 5 dakika sürdü, 18,7 GB log üretti. Constraint silinince tablo heap'e döner; tablo ve bütün index'ler iki kez yeniden yazılır.
-- Uygulamanın 61 `DELETE` komutu deadlock hatası (`Msg 1205`) aldı, en uzun yazma 6 sn sürdü. Uygulamanız deadlock'ta yeniden denemiyorsa bu yöntemi kullanmayın.
-- Adımlar ayrı ayrı tamamlanır. Arada durursa tablo çalışır durumda kalır; kaldığınız adımdan devam edin.
+**Neden bu kadar pahalı?** Primary key silinince tablo sırasız bir yığına (heap) dönüşür. Sonra yeniden sıralanır. Yani tablo ve bütün index'ler iki kez yazılır.
+
+**Yarıda kalırsa** tablo çalışır durumda kalır. Her komut kendi başına tamamlanır; kaldığınız komuttan devam edin.
 
 ---
 
 ## 7. Online 2: trigger ile eşitle, arka planda doldur
 
-Bütün edition'larda çalışır.
+Bütün edition'larda çalışır. Fikir şu: yeni tabloyu arka planda doldururken, eski tabloya gelen her değişikliği yeni tabloya da yazarız. İki tablo eşitlenince isimleri değiştiririz.
 
-1. Yeni, boş partition'lı tablo oluşturulur.
-2. Eski tabloya gelen her değişikliği yeni tabloya da yazan bir trigger eklenir.
-3. Eski satırlar küçük parçalar halinde kopyalanır.
-4. İki tablo karşılaştırılır.
-5. İsimler değiştirilir.
+```mermaid
+flowchart LR
+    U([Uygulama]) --> E[("orders<br/>eski tablo")]
+    E == "trigger: yeni değişiklikler" ==> Y[("orders_new<br/>partition'lı")]
+    E -. "kopyalama: eski satırlar" .-> Y
+```
 
-**Adım 1: Yeni tablo.** [5.2](#52-kopyalayarak-okumalar-açık-kalır)'deki ilk blokla `orders_new`'i oluşturun, sonra index'lerini ekleyin:
+| Adım | Ne yapıyoruz | Uygulama |
+|---|---|---|
+| 1 | Boş partition'lı tabloyu oluştur | 🟢 Çalışır |
+| 2 | Eşitleme trigger'larını ekle | 🟢 Çalışır |
+| 3 | Eski satırları parça parça kopyala | 🟢 Çalışır, bazı yazmalar kısa bekler |
+| 4 | İki tabloyu karşılaştır | 🟢 Çalışır |
+| 5 | İsimleri değiştir | 🟡 0,2 sn bekler |
+
+> ⚠️ Adım 2'den adım 5'e kadar tabloda `TRUNCATE` ve kolon değişikliği **yapmayın**. Trigger bunları yeni tabloya yansıtmaz.
+
+### Adım 1 — Yeni tabloyu oluşturun
+
+📍 **SSMS**
+
+Önce [5.2](#52-kopyalayarak-okumalar-açık-kalır)'nin 1. adımındaki blokla `orders_new` tablosunu oluşturun. Sonra index'lerini ekleyin:
 
 ```sql
 CREATE INDEX IX_orders_customer ON dbo.orders_new (customer_id) ON ps_orders (order_date);
 CREATE INDEX IX_orders_date ON dbo.orders_new (order_date) ON ps_orders (order_date);
 ```
 
-**Adım 2: Trigger'lar.** İkincisi, geçişten sonra eski tabloyu güncel tutmak içindir ve şimdilik kapalıdır.
+### Adım 2 — Trigger'ları ekleyin
+
+📍 **SSMS**
+
+Trigger, bir tabloda değişiklik olunca kendiliğinden çalışan koddur. İki tane ekliyoruz:
+
+- **`trg_orders_sync`**: `orders`'a gelen her değişikliği `orders_new`'e de uygular. Hemen çalışmaya başlar.
+- **`trg_orders_reverse`**: geçişten sonra tersini yapar ve eski tabloyu güncel tutar. Geri dönebilmek içindir. **Şimdilik kapalıdır.**
 
 ```sql
 CREATE TRIGGER dbo.trg_orders_reverse ON dbo.orders_new WITH EXECUTE AS OWNER
@@ -360,10 +535,13 @@ END
 GO
 ```
 
-- `EXECUTE AS OWNER` gereklidir: `IDENTITY_INSERT` tabloda `ALTER` yetkisi ister, uygulama kullanıcısında bu yoktur.
-- `TRUNCATE TABLE` trigger'ı çalıştırmaz. Bu süre boyunca tabloda `TRUNCATE` ve kolon değişikliği yapmayın.
+**`EXECUTE AS OWNER` neden var?** Trigger `IDENTITY_INSERT` kullanır ve bu, tabloda `ALTER` yetkisi ister. Uygulama kullanıcısında bu yetki yoktur.
 
-**Adım 3: Eski satırları kopyalamak.** Her parça ayrı `COMMIT` edilir.
+### Adım 3 — Eski satırları kopyalayın
+
+📍 **SSMS**
+
+Bütün satırları tek seferde kopyalamak uzun süre kilit tutar. Bu yüzden küçük parçalarla ilerliyoruz. Aşağıdaki prosedür her seferinde 4.000 `id`'lik bir aralığı kopyalar ve hemen `COMMIT` eder.
 
 ```sql
 CREATE PROCEDURE dbo.orders_backfill @from bigint, @to bigint, @batch int = 4000
@@ -398,19 +576,27 @@ END
 GO
 ```
 
-En büyük `id`'yi bulun, aralığı bölüp ayrı oturumlarda çalıştırın. Testte dört oturum 10 milyon satırı 143 saniyede kopyaladı:
+Şimdi en küçük ve en büyük `id`'yi bulun, aralığı bölün ve her parçayı **ayrı bir sorgu penceresinde** başlatın. İlk pencere şöyle görünür:
 
 ```sql
 SELECT MIN(id) AS min_id, MAX(id) AS max_id FROM dbo.orders;
 EXEC dbo.orders_backfill 1, 2500000;
 ```
 
-- **`REPEATABLEREAD`'i kaldırmayın.** Onsuz, kopyalama sırasında silinen satır yeni tabloda geri gelir. Testte `READ_COMMITTED_SNAPSHOT` kapalıyken de açıkken de bu oldu; ipucuyla fark çıkmadı.
-- **`@batch` değerini 5.000'in altında tutun.** Tek komut yaklaşık 5.000 kilide ulaşınca SQL Server bütün tabloyu kilitlemeye geçebilir.
-- Uygulamayla çakışınca geri çekilen kopyalama olur: testte 29 parça kendiliğinden yeniden denendi, uygulama hiç hata almadı. En uzun yazma 1 sn sürdü; 48.000 yazmanın %5'i 100 ms'yi geçti.
-- Yarıda kalırsa aynı aralıkla yeniden başlatın; kopyalanmış satırlar atlanır.
+Testte dört pencere, 10 milyon satırı 143 saniyede kopyaladı.
 
-**Adım 4: Kontrol.** `SNAPSHOT`, uygulama çalışırken iki tabloyu aynı andaki haliyle okur. Satır sayıları eşit, `different_rows` sıfır olmalıdır. Testte 6 sn sürdü.
+**Bilmeniz gerekenler:**
+
+- **`REPEATABLEREAD`'i kaldırmayın.** Bu olmadan, kopyalama sırasında silinen satır yeni tabloda geri gelir. Testte `READ_COMMITTED_SNAPSHOT` kapalıyken de açıkken de bunu gördük. `REPEATABLEREAD` ile fark çıkmadı.
+- **`@batch` değerini 5.000'in altında tutun.** Tek komut yaklaşık 5.000 kilide ulaşınca SQL Server bütün tabloyu kilitleyebilir.
+- **Çakışmada geri çekilen kopyalamadır.** Testte 29 parça kendiliğinden yeniden denendi, uygulama hiç hata almadı. En uzun yazma 1 sn sürdü; 48.000 yazmanın %5'i 100 ms'yi geçti.
+- **Yarıda kalırsa** aynı aralıkla yeniden başlatın. Kopyalanmış satırlar atlanır.
+
+### Adım 4 — İki tabloyu karşılaştırın
+
+📍 **SSMS** · testte 6 sn
+
+`SNAPSHOT`, iki tabloyu tam olarak aynı andaki haliyle okur. Bu yüzden uygulama çalışırken de doğru sonuç verir.
 
 ```sql
 ALTER DATABASE CURRENT SET ALLOW_SNAPSHOT_ISOLATION ON;
@@ -430,7 +616,13 @@ COMMIT;
 SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
 ```
 
-**Adım 5: Geçiş.** Testte kilit 0,2 sn tutuldu. Yetkileri önceden `orders_new`'e verin.
+**Görmeniz gereken:** `old` ve `new` satırları **aynıdır**, `different_rows` ise **0**'dır. Farklıysa geçiş yapmayın.
+
+### Adım 5 — Geçiş
+
+📍 **SSMS** · 🟡 uygulama çok kısa bekler (testte 0,2 sn)
+
+Önce yetkileri `orders_new` tablosuna verin. Sonra bloğu çalıştırın:
 
 ```sql
 SET XACT_ABORT ON;
@@ -447,9 +639,15 @@ ENABLE TRIGGER dbo.trg_orders_reverse ON dbo.orders;
 COMMIT;
 ```
 
-`Msg 1222` (lock timeout) alırsanız işlem geri alınmıştır; tekrar deneyin. Eşitleme sürdüğü için veri kaybı olmaz.
+Blok tabloyu kilitler, eşitleme trigger'ını kapatır, `id` sayacını aktarır, isimleri değiştirir ve ters yöndeki trigger'ı açar.
 
-**Geri dönüş.** Eski tablo güncel olduğu için yalnızca isimler geri değişir:
+**`Msg 1222` (lock timeout) alırsanız** işlem geri alınmıştır; tekrar deneyin. Eşitleme hâlâ sürdüğü için veri kaybı olmaz.
+
+### Geri dönüş
+
+📍 **SSMS**
+
+Eski tablo güncel olduğu için yalnızca isimler geri değişir:
 
 ```sql
 SET XACT_ABORT ON;
@@ -465,7 +663,11 @@ EXEC sp_rename 'dbo.orders_old', 'orders';
 COMMIT;
 ```
 
-**Her şey yolundaysa**, birkaç gün sonra temizlik:
+### Temizlik
+
+📍 **SSMS**
+
+Her şey yolundaysa birkaç gün sonra eski tabloyu ve yardımcı kodları silin. Bundan sonra geri dönüş yoktur.
 
 ```sql
 DROP TRIGGER dbo.trg_orders_reverse;
@@ -473,15 +675,17 @@ DROP TABLE dbo.orders_old;
 DROP PROCEDURE dbo.orders_backfill;
 ```
 
-`ALLOW_SNAPSHOT_ISOLATION`'ı yalnızca bunun için açtıysanız kapatın: `ALTER DATABASE CURRENT SET ALLOW_SNAPSHOT_ISOLATION OFF;`
+4. adımda açılan `ALLOW_SNAPSHOT_ISOLATION` ayarını yalnızca bu iş için açtıysanız kapatın: `ALTER DATABASE CURRENT SET ALLOW_SNAPSHOT_ISOLATION OFF;`
 
 ---
 
 ## 8. Günlük bakım
 
+Bölünmüş bir tablo iki düzenli iş ister: **yeni sınır eklemek** ve **eski partition'ları silmek**. İkisi de çok kısa sürer. Ama yanlış zamanda çalıştırırsanız uygulama bekler.
+
 ### 8.1 Hangi komut kimi bekletir?
 
-Bir oturum **başka bir partition'daki** satırı güncelleyip transaction'ı 4 saniye açık tuttu. O sırada bakım komutu, ardından başka bir oturumdan basit bir `SELECT` çalıştırıldı (SQL Server 2025, 8 çekirdek):
+Tehlikeli olan komutun kendisi değil, **kilit beklerken arkasında oluşan kuyruktur**. Bunu görmek için bir oturumda **başka bir partition'daki** satırı güncelleyip transaction'ı 4 saniye açık tuttuk. O sırada bakım komutunu, ardından başka bir oturumdan basit bir `SELECT` çalıştırdık (SQL Server 2025, 8 çekirdek):
 
 | Komut | Komut bekledi mi? | Arkadan gelen `SELECT` bekledi mi? |
 |---|---|---|
@@ -493,22 +697,27 @@ Bir oturum **başka bir partition'daki** satırı güncelleyip transaction'ı 4 
 | `ALTER INDEX ... REBUILD PARTITION = n` | 3,3 sn | **2,7 sn** |
 | Aynısı, `ONLINE = ON` | 3,4 sn | Hayır |
 
-- Bu komutların kendisi milisaniyeler sürer; tehlikeli olan kilidi **beklerken** arkada oluşan kuyruktur.
-- Her birinden önce `SET LOCK_TIMEOUT 2000;` yazın. Testte 1.000 ms ile `SPLIT` 1 sn sonra vazgeçti, arkadaki `SELECT` 0,5 sn bekledi.
-- 16 ve üzeri çekirdekte arkadan gelen sorgular bazen bekler bazen beklemez. Sebep SQL Server'ın kilitleri çekirdeklere bölmesidir. Tek bir denemede bekleme görmemeniz komutun güvenli olduğu anlamına gelmez.
+**Ne yapmalı?**
+
+- Her bakım komutundan önce `SET LOCK_TIMEOUT 2000;` yazın. Komut 2 saniye içinde kilidi alamazsa vazgeçer ve kuyruk dağılır. Testte 1.000 ms ile `SPLIT` 1 sn sonra vazgeçti, arkadaki `SELECT` yalnızca 0,5 sn bekledi.
+- `SWITCH` için `WAIT_AT_LOW_PRIORITY`, rebuild için `ONLINE = ON` kullanın. Bunlar arkadakileri bekletmez.
+
+> **"Denedim, bekletmedi" demek yeterli değildir.** 16 ve üzeri çekirdekte arkadan gelen sorgular bazen bekler, bazen beklemez. SQL Server bu sunucularda kilitleri çekirdeklere böler ve sonuç şansa bağlıdır.
 
 ### 8.2 Yeni partition eklemek
 
-**Sınırı, tarihi gelmeden ekleyin.** `SPLIT`, yeni sınırın ötesindeki satırları taşır. 464.000 satırlık partition'da:
+> ⚠️ **Yeni sınırı, tarihi gelmeden ekleyin.** Geç kalırsanız satırlar son partition'da birikir ve `SPLIT` bunları taşımak zorunda kalır. Taşıma sırasında tablo kilitlidir.
+
+464.000 satırlık bir partition'da farkı ölçtük:
 
 | `SPLIT` | Süre | Log |
 |---|---|---|
 | Yeni sınırdan sonra satır yok | 41 ms | 0 |
 | Satırların yarısı yeni sınırdan sonra | 3,4 sn | 146 MB |
 
-Taşıma sürerken tablo kilitlidir ve süre satır sayısıyla büyür.
+Süre, satır sayısıyla birlikte büyür.
 
-[create_future_partitions.sql](create_future_partitions.sql) son sınırdan itibaren gereken komutları üretir. Kendisi hiçbir şeyi değiştirmez; çıktıyı inceleyip çalıştırın:
+[create_future_partitions.sql](create_future_partitions.sql) son sınırdan başlayarak gereken komutları üretir. Kendisi hiçbir şeyi değiştirmez. Çıktıyı inceleyin, sonra çalıştırın. Ürettiği komutlar şöyle görünür:
 
 ```sql
 SET LOCK_TIMEOUT 2000;
@@ -516,10 +725,12 @@ ALTER PARTITION SCHEME [ps_orders] NEXT USED [PRIMARY];
 ALTER PARTITION FUNCTION [pf_orders]() SPLIT RANGE (CONVERT(datetime2(3), '2027-05-01T00:00:00', 126));
 ```
 
-- Her `SPLIT`'ten önce `NEXT USED` gerekir. Unutulursa `SPLIT` yapılmaz (`Msg 7710`).
-- Aynı function'ı kullanan **bütün tablolar** bölünür. Her büyük tabloya kendi function'ını verin.
+- **Her `SPLIT`'ten önce `NEXT USED` gerekir.** Yeni partition'ın hangi filegroup'ta duracağını söyler. Unutulursa `SPLIT` yapılmaz (`Msg 7710`).
+- **Aynı function'ı kullanan bütün tablolar bölünür.** Bu yüzden her büyük tabloya kendi function'ını verin.
 
 ### 8.3 Eski partition'ı silmek
+
+Önce partition'ı boşaltın, sonra sınırını kaldırın:
 
 ```sql
 DECLARE @p int = $PARTITION.pf_orders('20250115');
@@ -528,10 +739,14 @@ TRUNCATE TABLE dbo.orders WITH (PARTITIONS (@p));
 ALTER PARTITION FUNCTION pf_orders() MERGE RANGE ('20250101');
 ```
 
-- Partition numaraları `MERGE` ve `SPLIT` sonrası kayar. Numarayı elle yazmayın, `$PARTITION` ile bulun.
-- `MERGE`'ten önce iki komşu partition'ın da boş olduğundan emin olun. İki dolu partition'ı birleştirmek testte 1 sn sürdü ve 69 MB log üretti.
+- **Partition numarasını elle yazmayın.** Numaralar her `MERGE` ve `SPLIT`'ten sonra kayar. `$PARTITION` doğru numarayı tarihten bulur.
+- **`MERGE`'ten önce iki komşu partition'ın da boş olduğundan emin olun.** İki dolu partition'ı birleştirmek testte 1 sn sürdü ve 69 MB log üretti.
 
-**Arşivlemek istiyorsanız** `SWITCH` ile partition'ı ayrı bir tabloya çıkarın. Hedef tablo boş olmalı, aynı kolonlara, aynı index'lere sahip olmalı ve aynı filegroup'ta durmalıdır:
+**Silmek yerine arşivlemek istiyorsanız** partition'ı `SWITCH` ile ayrı bir tabloya çıkarın. Veri taşınmaz, yalnızca sahibi değişir. Hedef tablo şu şartları sağlamalıdır:
+
+- Boş olmalı
+- Aynı kolonlara ve aynı index'lere sahip olmalı
+- Aynı filegroup'ta durmalı
 
 ```sql
 CREATE TABLE dbo.orders_archive (
@@ -551,11 +766,13 @@ ALTER TABLE dbo.orders SWITCH PARTITION @p TO dbo.orders_archive
   WITH (WAIT_AT_LOW_PRIORITY (MAX_DURATION = 1 MINUTES, ABORT_AFTER_WAIT = SELF));
 ```
 
-`WAIT_AT_LOW_PRIORITY` kuyruk oluşturmadan bekler; süre dolunca `SELF` komutu iptal eder.
+`WAIT_AT_LOW_PRIORITY`, komutun kuyruk oluşturmadan beklemesini sağlar. Süre dolunca `ABORT_AFTER_WAIT = SELF` komutun kendisini iptal eder.
 
 ### 8.4 Toplu veri yüklemek
 
-Veriyi ayrı bir tabloya yükleyip anında tabloya ekleyebilirsiniz. Yüklenen tabloda, satırların o aralıkta olduğunu garanti eden bir `CHECK` şarttır; yoksa `Msg 4982` alırsınız:
+`SWITCH` ters yönde de çalışır: veriyi ayrı bir tabloya yükler, hazır olunca tek komutla asıl tabloya eklersiniz. Uygulama yükleme sırasında hiçbir şey hissetmez.
+
+Tek şart, yüklenen tablodaki satırların doğru aralıkta olduğunu garanti eden bir `CHECK` kuralıdır. Yoksa `Msg 4982` alırsınız. Örnek, yukarıda arşivlenen Şubat verisini geri ekler:
 
 ```sql
 ALTER TABLE dbo.orders_archive WITH CHECK ADD CONSTRAINT CK_orders_archive
@@ -568,7 +785,7 @@ ALTER TABLE dbo.orders_archive SWITCH TO dbo.orders PARTITION @p;
 
 ### 8.5 Rebuild, sıkıştırma ve istatistik
 
-Bütün tablo yerine yalnızca gereken partition'ı işleyin:
+Bütün tablo yerine yalnızca gereken partition'ı işleyin. Fark büyüktür:
 
 | `ALTER INDEX PK_orders ... REBUILD` | Süre | Log |
 |---|---|---|
@@ -576,15 +793,15 @@ Bütün tablo yerine yalnızca gereken partition'ı işleyin:
 | Tek partition | 0,8 sn | 39 MB |
 | Tek partition, `DATA_COMPRESSION = PAGE` | 0,3 sn | 26 MB |
 
-Artık değişmeyen eski aylar sıkıştırmaya en uygun olanlardır. Bir ayın verisi (tablo kısmı) 38 MB'tan 25 MB'a indi.
+**Sıkıştırma** için en uygun yer, artık değişmeyen eski aylardır. Bir ayın verisi (tablo kısmı) 38 MB'tan 25 MB'a indi:
 
 ```sql
 ALTER INDEX PK_orders ON dbo.orders REBUILD PARTITION = 10 WITH (ONLINE = ON, DATA_COMPRESSION = PAGE);
 ```
 
-Standard'da `ONLINE = ON` kısmını çıkarın.
+Standard edition kullanıyorsanız `ONLINE = ON` kısmını çıkarın.
 
-İstatistikler varsayılan olarak bütün tablo içindir. `INCREMENTAL` istatistik yalnızca değişen partition'ı okuyarak güncellenir; testte 1 sn yerine 0,1 sn sürdü:
+**İstatistikler** varsayılan olarak bütün tablo için tutulur. `INCREMENTAL` istatistikte yalnızca değişen partition okunur; testte güncelleme 1 sn yerine 0,1 sn sürdü:
 
 ```sql
 CREATE STATISTICS ST_orders_status ON dbo.orders (status) WITH FULLSCAN, INCREMENTAL = ON;
@@ -593,14 +810,16 @@ UPDATE STATISTICS dbo.orders (ST_orders_status) WITH RESAMPLE ON PARTITIONS (24)
 
 ### 8.6 Lock escalation
 
-Varsayılan ayar `TABLE`'dır: tek partition'da çok satır değiştiren bir komut **bütün tabloyu** kilitleyebilir. `AUTO`, kilidi o partition'da tutar.
+Bir komut çok satır değiştirince SQL Server binlerce küçük kilit yerine tek büyük kilide geçer. Buna **lock escalation** denir. Varsayılan ayarda (`TABLE`) bu büyük kilit **bütün tabloyu** kapsar. `AUTO` ayarında ise yalnızca o partition'ı.
 
-Testte bir oturum Nisan partition'ında 20.000 satır güncelleyip transaction'ı 3 sn açık tuttu; başka bir oturum Ocak'taki bir satırı güncelledi:
+Testte bir oturum Nisan partition'ında 20.000 satır güncelleyip transaction'ı 3 sn açık tuttu. Başka bir oturum Ocak'taki bir satırı güncelledi:
 
 | `LOCK_ESCALATION` | Alınan kilit | Ocak'taki güncelleme |
 |---|---|---|
 | `TABLE` (varsayılan) | Tabloda `X` | 2,1 sn bekledi |
 | `AUTO` | Yalnızca partition'da `X` | Beklemedi |
+
+Ayarı değiştirmek için:
 
 ```sql
 ALTER TABLE dbo.orders SET (LOCK_ESCALATION = AUTO);
@@ -621,6 +840,8 @@ ALTER TABLE dbo.orders SET (LOCK_ESCALATION = AUTO);
 
 ## 9. Sık görülen hatalar
 
+Aldığınız `Msg` numarasını sol sütunda bulun:
+
 | Hata | Sebep ve çözüm |
 |---|---|
 | `Msg 1908` Partition columns for a unique index must be a subset of the index key | Unique index ya da primary key partition kolonunu içermiyor. [3](#3-başlamadan-önce) |
@@ -639,11 +860,17 @@ ALTER TABLE dbo.orders SET (LOCK_ESCALATION = AUTO);
 
 ## 10. Dönüşüm sonrası kontrol listesi
 
+**Hemen kontrol edin:**
+
 - [ ] Satır sayısı öncekiyle aynı mı?
-- [ ] Yeni `INSERT` doğru partition'a ve doğru `id` ile yazılıyor mu? `SELECT TOP (5) $PARTITION.pf_orders(order_date) AS p, * FROM dbo.orders ORDER BY id DESC;`
+- [ ] Yeni satır doğru partition'a ve doğru `id` ile yazılıyor mu? `SELECT TOP (5) $PARTITION.pf_orders(order_date) AS p, * FROM dbo.orders ORDER BY id DESC;`
 - [ ] [partition_problems.sql](partition_problems.sql) hizasız index gösteriyor mu?
-- [ ] Yeni tablo yöntemi kullandıysanız `GRANT`'ler ve trigger'lar yeni tabloda mı?
+- [ ] Yeni tablo yöntemi kullandıysanız yetkiler ve trigger'lar yeni tabloda mı? ([3.6](#36-tabloya-bağlı-nesneleri-listeleyin)'daki listeyle karşılaştırın)
 - [ ] En sık çalışan sorguların planında `Actual Partition Count` beklediğiniz gibi mi? ([2.1](#21-elimination-neden-çalışmıyor))
-- [ ] Gelecek sınırları ekleyen bir SQL Server Agent işi kuruldu mu?
 - [ ] Log yedekleri ve Always On ikincilleri yetişti mi?
-- [ ] Eski tablo ne zaman silinecek?
+
+**Sonrası için kurun:**
+
+- [ ] Gelecek sınırları ekleyen bir SQL Server Agent işi
+- [ ] Günlük [partition_problems.sql](partition_problems.sql) kontrolü
+- [ ] Eski tablonun silineceği tarih
