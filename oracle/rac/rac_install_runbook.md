@@ -30,6 +30,27 @@ Buradaki adımlar Oracle Linux 9.9 üzerinde Grid Infrastructure ve Database 19.
 | **SCAN** | Uygulamanın kullandığı tek isim. DNS'te üç adrese çözülür |
 | **OCR ve voting disk** | Cluster'ın ayarları ve "hangi node hayatta" kaydı. Ortak diskte durur |
 
+### Neden üç disk grubu var?
+
+DATA ve FRA veritabanının, OCR ise cluster'ın kendi dosyalarını tutar.
+
+| Disk grubu | İçindekiler | Kim kullanır | Bu kurulumda |
+|---|---|---|---|
+| **OCR** | OCR ve voting disk | Clusterware | 3 × 2 GB, `NORMAL` |
+| **DATA** | Datafile, redo log, control file | Veritabanı | 3 × 15 GB, `NORMAL` |
+| **FRA** | Archive log, flashback log, yedekler | Veritabanı | 1 × 20 GB, `EXTERNAL` |
+
+- **OCR (Oracle Cluster Registry)** cluster'ın ayar defteridir: hangi node'lar, veritabanları, servisler ve VIP'ler var, nerede çalışmalılar. `srvctl` ile eklenen her servis buraya yazılır.
+- **Voting disk**, node'ların "hayattayım" işareti bıraktığı yerdir. Interconnect koparsa iki node da diğerinin öldüğünü sanıp aynı veriye kontrolsüz yazabilir (split brain). Voting disk kimin kalacağını belirler, diğer node cluster'dan çıkarılır.
+
+**Ayrı grup şart mı?** Değil; bu dosyalar DATA'da da durabilir. Ayırmanın üç faydası var:
+
+1. **Kurulum sırası:** Grid, veritabanından önce kurulur ve hemen bir disk grubu ister. DATA ve FRA sonra oluşturulur ([5.6](#56-data-ve-fra-disk-grupları)).
+2. **Bağımsızlık:** DATA'da bakım yapılırken veya DATA yeniden oluşturulurken cluster'ın dosyaları etkilenmez.
+3. **Farklı disk ihtiyacı:** Node, voting disk'lerin yarıdan fazlasını görmek zorundadır. Bu yüzden `NORMAL` yedeklilikte en az üç disk gerekir: biri kaybolunca ikisi kalır. Veri için `NORMAL`'de iki disk yeter.
+
+OCR grubu küçüktür, çünkü içinde uygulama verisi yoktur. Ama voting disk'lerin çoğu kaybolursa DATA sağlam olsa bile cluster ve veritabanı durur. Başka ortamlarda aynı grubu `CRS`, `GRID` veya `OCRVOTE` adıyla görebilirsiniz.
+
 ### Kaynak
 
 Bilgisayarda 62 GB RAM, 8 çekirdek ve NVMe disk vardı.
