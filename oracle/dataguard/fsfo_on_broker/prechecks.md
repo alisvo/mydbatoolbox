@@ -13,7 +13,7 @@ Every check in this phase is **read-only**. The goal is to prove that the curren
 | 4 | Protection mode and broker properties, switchover test |
 | 5 | Observer host: client, wallet, systemd service |
 | 6 | FSFO properties, enable FSFO, start the observer |
-| 7 | Testing, monitoring, handover |
+| 7 | Failover test and reinstatement |
 
 ---
 
@@ -313,7 +313,7 @@ exit
 
 **Typical result:** `CONFIGURE ARCHIVELOG DELETION POLICY TO NONE; # default`
 
-**Recommendation:** `CONFIGURE ARCHIVELOG DELETION POLICY TO APPLIED ON ALL STANDBY;` so RMAN never deletes archived logs the standby still needs. This matters in Phase 3, when redo shipping pauses briefly and archived logs accumulate.
+**Recommendation:** `CONFIGURE ARCHIVELOG DELETION POLICY TO APPLIED ON ALL STANDBY;` so RMAN never deletes archived logs the standby still needs. The other side of it: if a standby stays down for long, no archived log becomes reclaimable, the FRA fills up and the primary stops. Watch the FRA while a standby is down, and change the policy before removing a standby. This matters in Phase 3, when redo shipping pauses briefly and archived logs accumulate.
 **In Phase 1, record it only; don't change it.**
 
 ---
@@ -372,4 +372,4 @@ grep -nE "ORA-|TNS-" /u01/app/oracle/diag/rdbms/orcl_dg1/ORCL/trace/alert_ORCL.l
 
 ---
 
-*Next: [Phases 2–6 — Setup](broker_fsfo_02_setup.md)*
+*Next: [Phases 2–6 — Setup](setup.md)*

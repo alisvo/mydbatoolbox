@@ -60,7 +60,14 @@ ls -l $ORACLE_HOME/dbs/dr[12]*.dat
 
 The broker needs a static listener entry on each node so it can restart an instance during switchover or failover.
 
-**Append** the `SID_LIST_LISTENER` block to the existing `$ORACLE_HOME/network/admin/listener.ora`. Do not replace or change the existing `LISTENER` definition.
+Check whether the file already has a `SID_LIST_LISTENER` block (`create_dataguard_nobroker.md` adds one on the standby):
+
+```bash
+grep -n -i SID_LIST_ $ORACLE_HOME/network/admin/listener.ora
+```
+
+- **No block:** append the block below to the existing `listener.ora`. Do not change the existing `LISTENER` definition.
+- **Block exists:** add only the `SID_DESC` part inside its `SID_LIST`. Do **not** add a second `SID_LIST_LISTENER` block: the listener uses the last one and drops the first without any error.
 
 **oracle1 — add to `listener.ora`:**
 
@@ -538,7 +545,7 @@ ENABLE CONFIGURATION;
 - Always use `DGMGRL` for Data Guard operations. Do not mix it with manual `ALTER SYSTEM` commands for transport or apply settings (`LOG_ARCHIVE_DEST_n`, `FAL_SERVER`, `LOG_ARCHIVE_CONFIG`, `RECOVER MANAGED STANDBY ...`).
 - Always connect DGMGRL with `sys@<db>` and password, not OS auth.
 - Do not manually set `LOG_ARCHIVE_DEST_n` with `SERVICE=`; the broker owns redo transport.
-- `REINSTATE` after a failover only works if **Flashback Database** was enabled on the old primary before the failover. Without it the old primary must be rebuilt as a standby. Flashback is also required for Fast-Start Failover.
+- `REINSTATE` after a failover only works if **Flashback Database** was enabled on the old primary before the failover. Without it the old primary must be rebuilt as a standby. Fast-Start Failover can be enabled without Flashback, but then the old primary is not reinstated automatically.
 - After adding or resizing online redo logs, re-check the SRL count and size on both nodes (online groups + 1, same size).
 - Protection mode and log transport mode changes must go through the broker:
 

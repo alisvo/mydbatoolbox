@@ -4,66 +4,120 @@ Failover işlemi, Primary veritabanının kurtarılamadığı (Disaster) senaryo
 
 ---
 
-## 1. (Mümkünse) Redo Logları Flush Etmek (Primary Üzerinde)
-Eğer Primary sunucuya işletim sistemi seviyesinde erişilebiliyor ve veritabanı sadece sorun yaşıyor ama en azından `MOUNT` moda alınabiliyorsa, henüz Standby'a gönderilmemiş redo logların aktarılması sağlanır.
+## 1. Eski Primary'nin Kapalı Olduğundan Emin Olma
 
-> **DİKKAT:** Primary sunucu tamamen kapandıysa, donanım arızası varsa veya sunucuya hiçbir şekilde **ulaşılamıyorsa**, bu adımı atlayıp vakit kaybetmeden doğrudan **Adım 2'ye (Standby)** geçin.
-
-```sql
--- Eğer primary MOUNT modda açılabiliyorsa çalıştırılacak komutlar:
-STARTUP MOUNT;
-ALTER SYSTEM FLUSH REDO TO '<standby_db_name>';
-```
+Failover'dan sonra eski primary kendi başına açılırsa iki ayrı primary oluşur (split brain) ve uygulamanın bir kısmı yanlış veritabanına yazabilir. Sunucuya erişilebiliyorsa instance kapatılır ve otomatik başlatma (systemd, Oracle Restart, `/etc/oratab`) devre dışı bırakılır. Erişilemiyorsa sunucunun kapalı olduğu sanallaştırma/donanım tarafından doğrulanır.
 
 ---
 
-## 2. Standby Üzerinde Recovery Sürecini Durdurma
-Artık tüm işlemleri **Standby sunucusu** üzerinden yapacağız. Standby veritabanına bağlanılır ve logları apply eden MRP (Managed Recovery Process) iptal edilir.
+## 2. (Mümkünse) Kalan Redo'yu Göndermek (Primary Üzerinde)
+
+Primary açılamıyor ama en azından `MOUNT` moda alınabiliyorsa, henüz gönderilmemiş redo standby'a aktarılabilir. Standby'da redo apply bu sırada çalışıyor olmalıdır.
+
+> **DİKKAT:** Primary'ye hiçbir şekilde ulaşılamıyorsa bu adımı atlayıp Adım 3'e geçin.
+
+```sql
+STARTUP MOUNT;
+ALTER SYSTEM FLUSH REDO TO '<standby_db_unique_name>';
+SHUTDOWN IMMEDIATE;
+```
+
+`FLUSH REDO` hatasız biterse veri kaybı olmaz. Sonrasında primary tekrar **açılmaz**.
+
+---
+
+## 3. Eksik Log Kontrolü (Standby Üzerinde)
+
+Buradan sonraki bütün adımlar **standby sunucusunda** yapılır.
+
+```sql
+SELECT thread#, low_sequence#, high_sequence# FROM v$archive_gap;
+```
+
+Satır dönerse eksik archive log'lar primary'den, yedekten veya başka bir standby'dan kopyalanıp kaydedilir ve sorgu tekrarlanır:
+
+```sql
+ALTER DATABASE REGISTER PHYSICAL LOGFILE '<archive_log_yolu>';
+```
+
+Eksik log bulunamıyorsa failover yine yapılabilir, ama veri kaybı olur.
+
+---
+
+## 4. Recovery'yi Durdurma ve Failover
 
 ```sql
 ALTER DATABASE RECOVER MANAGED STANDBY DATABASE CANCEL;
+ALTER DATABASE FAILOVER TO <standby_db_unique_name>;
 ```
 
----
+Normal yol budur. Standby'a ulaşmış bütün redo uygulanır ve rol `PRIMARY` olur. Komut hata verirse alert log'a bakılır, sebep giderilir ve **aynı komut tekrar çalıştırılır**.
 
-## 3. Bekleyen Tüm Logların Uygulanması (FINISH)
-Standby üzerinde hali hazırda bulunan tüm archivelog ve standby redo logların eksiksiz bir şekilde işlenmesini sağlamak için `FINISH` komutu çalıştırılır. Bu adım, "Graceful Failover" (veri kaybını sıfırlamak veya minimuma indirmek) için kritiktir.
+### Son çare: ACTIVATE
+
+Hata giderilemiyorsa ve **veri kaybı kabul ediliyorsa**:
 
 ```sql
-ALTER DATABASE RECOVER MANAGED STANDBY DATABASE FINISH;
+ALTER DATABASE ACTIVATE PHYSICAL STANDBY DATABASE;
 ```
 
-> **Eğer bu komut HATA verirse (Örn: ORA-16089 / Eksik Log-GAP durumu):**
-> Geri getirilemeyen veya Primary'de kalan loglar sebebiyle `FINISH` komutu hata dönüyorsa; ancak siz veritabanını **veri kaybını göze alarak** mecburen ayağa kaldırmak zorundaysanız bu adımı atlayıp doğrudan zorunlu aktivasyon (Adım 4) komutunu çalıştırabilirsiniz.
-
----
-
-## 4. Standby Veritabanını Primary Olarak Aktive Etme
-Standby veritabanını kalıcı olarak Primary rolüne geçiriyoruz. (Bu işlem "Resetlogs" operasyonu yapılmasını gerektiren bir yol ayrımıdır).
-
-```sql
-ALTER DATABASE ACTIVATE STANDBY DATABASE;
-```
+> `ACTIVATE`, standby'a ulaşmış ama henüz uygulanmamış redo'yu beklemez. `FAILOVER TO` denenmeden kullanılmaz.
 
 ---
 
 ## 5. Yeni Primary Veritabanını Açma
-Statü değiştikten sonra veritabanını erişime açıyoruz.
 
 ```sql
 ALTER DATABASE OPEN;
+SELECT name, db_unique_name, open_mode, database_role FROM v$database;
 ```
+
+*Beklenen:* `OPEN_MODE = READ WRITE`, `DATABASE_ROLE = PRIMARY`
 
 ---
 
-## 6. İşlem Sonrası Kontroller ve Sonraki Adımlar (Post-Failover)
+## 6. Failover Sonrası
 
-Yeni veritabanının rolü ve statüsü kontrol edilmelidir:
+1. **Tam yedek:** Vakit kaybetmeden tam yedek alınır. Failover yeni bir incarnation açmış olabilir: `SELECT incarnation#, resetlogs_time, status FROM v$database_incarnation;`
+2. **Uygulama bağlantıları:** Servislerin yeni primary'de açık olduğu ve uygulamanın bağlandığı kontrol edilir.
+3. **Diğer standby'lar:** Varsa redo apply'ları yeniden başlatılır: `ALTER DATABASE RECOVER MANAGED STANDBY DATABASE DISCONNECT;`
+
+---
+
+## 7. Eski Primary'yi Standby Olarak Geri Kazanma
+
+**Ön şart:** Eski primary'de `Flashback Database` failover'dan **önce** açık olmalı ve flashback log'ları failover anına kadar uzanmalıdır. Aksi halde standby yeniden kurulur (RMAN duplicate).
+
+**Yeni primary'de** rol değişim SCN'i alınır:
+
 ```sql
-SELECT name, open_mode, database_role FROM v$database;
+SELECT TO_CHAR(standby_became_primary_scn) AS scn FROM v$database;
 ```
-*Beklenen Çıktı:* `OPEN_MODE = READ WRITE` ve `DATABASE_ROLE = PRIMARY`
 
-> **Failover Sonrası Çok Önemli Uyarılar:**
-> 1. **Tam Yedek (Full Backup):** Veritabanı Failover sonrası yeni bir "Incarnation" (Resetlogs) ile açıldığı için **ACİLEN tam bir veritabanı yedeği** alınmalıdır. Aksi halde bu noktadan sonraki olası bir arızada geri dönüş şansınız olmaz.
-> 2. **Eski Primary'nin Durumu:** Eski Primary veritabanı onarılıp ayağa kalktığında artık otomatik olarak bu yapının bir parçası olamaz. Eğer `Flashback Database` özelliği açıksa, eski primary'yi "Flashback" ile Failover öncesi SCN numarasına döndürüp (Reinstate) yeni yapının Standby'ı yapabilirsiniz. Aksi halde eski sunucudaki her şeyi silip, RMAN Duplicate ile sıfırdan bir Standby kurulumu yapmanız gerekecektir.
+**Eski primary'de** (sadece `MOUNT`, kesinlikle `OPEN` değil):
+
+```sql
+STARTUP MOUNT;
+FLASHBACK DATABASE TO SCN <scn>;
+ALTER DATABASE CONVERT TO PHYSICAL STANDBY;
+SHUTDOWN IMMEDIATE;
+STARTUP MOUNT;
+```
+
+**Yeni primary'de** redo gönderimi kontrol edilir. Hedef `DEFER` ise veya hata durumundaysa açılır:
+
+```sql
+ALTER SYSTEM SET log_archive_dest_state_2 = ENABLE;
+ALTER SYSTEM SWITCH LOGFILE;
+SELECT dest_id, status, error FROM v$archive_dest_status WHERE dest_id = 2;
+```
+
+**Yeni standby'da** redo apply başlatılır:
+
+```sql
+ALTER DATABASE RECOVER MANAGED STANDBY DATABASE DISCONNECT;
+SELECT name, action FROM v$dataguard_process WHERE name = 'MRP0';
+SELECT name, value FROM v$dataguard_stats WHERE name IN ('transport lag', 'apply lag');
+```
+
+*Beklenen:* `MRP0` satırı görünür, iki gecikme de sıfıra yakındır.

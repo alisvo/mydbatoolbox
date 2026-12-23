@@ -105,11 +105,12 @@ create pfile='/tmp/pfile_before_removal.ora' from spfile;
 RMAN> show archivelog deletion policy;
 ```
 
-- `APPLIED ON STANDBY` (singular) — safe. Archives become reclaimable once *any*
-  standby has applied them.
-- `APPLIED ON ALL STANDBY` — **fix this first.** Once the removed node stops applying,
-  the condition can never be satisfied, archives are never reclaimed, the FRA fills
-  and redo apply stops.
+- `APPLIED ON STANDBY` — only `MANDATORY` standby destinations count. If the node being
+  removed is a `MANDATORY` destination, archives wait for it. Check with
+  `select dest_id, binding from v$archive_dest where target = 'STANDBY';`
+- `APPLIED ON ALL STANDBY` — **fix this first.** Every remote destination counts. Once
+  the removed node stops applying, archives are not reclaimed, the FRA fills up, and
+  when it is full **the primary stops** because it cannot archive.
 
 ---
 
@@ -187,8 +188,8 @@ to this point is fully reversible with no data movement.
 ### The rollback window is finite
 
 While the node is down, the primary keeps reclaiming archived logs under its deletion
-policy. With `APPLIED ON STANDBY`, an archive becomes reclaimable as soon as the
-*remaining* standby applies it, and is deleted under FRA pressure.
+policy. An archive that is reclaimable under that policy is deleted as soon as the FRA
+needs the space, whether or not the removed node has received it.
 
 Once the archives needed to close the gap are gone, the only way back is an RMAN
 duplicate. Track this explicitly:
@@ -335,7 +336,7 @@ alter system set log_archive_config = 'DG_CONFIG=(PRODDB,PRODDB_S1,PRODDB_S2)'
 ```sql
 -- 2. Primary
 alter system set log_archive_dest_3 =
-  'SERVICE=PRODDB_S2 LGWR ASYNC VALID_FOR=(ONLINE_LOGFILES,PRIMARY_ROLE) DB_UNIQUE_NAME=PRODDB_S2'
+  'SERVICE=PRODDB_S2 ASYNC VALID_FOR=(ONLINE_LOGFILES,PRIMARY_ROLE) DB_UNIQUE_NAME=PRODDB_S2'
   scope = both sid = '*';
 alter system set log_archive_dest_state_3 = 'ENABLE' scope = both sid = '*';
 alter system set fal_server = 'PRODDB_S1','PRODDB_S2' scope = both sid = '*';
@@ -344,7 +345,7 @@ alter system set fal_server = 'PRODDB_S1','PRODDB_S2' scope = both sid = '*';
 ```sql
 -- 3. Remaining standby
 alter system set log_archive_dest_3 =
-  'SERVICE=PRODDB_S2 LGWR ASYNC VALID_FOR=(ONLINE_LOGFILES,PRIMARY_ROLE) DB_UNIQUE_NAME=PRODDB_S2'
+  'SERVICE=PRODDB_S2 ASYNC VALID_FOR=(ONLINE_LOGFILES,PRIMARY_ROLE) DB_UNIQUE_NAME=PRODDB_S2'
   scope = both sid = '*';
 alter system set log_archive_dest_state_3 = 'ENABLE' scope = both sid = '*';
 alter system set fal_server = 'PRODDB','PRODDB_S1' scope = both sid = '*';
@@ -354,7 +355,7 @@ alter system set fal_server = 'PRODDB','PRODDB_S1' scope = both sid = '*';
 -- 4. Restarted node
 startup mount;
 alter database open read only;
-alter database recover managed standby database using current logfile disconnect from session;
+alter database recover managed standby database disconnect from session;
 ```
 
 Then watch the gap close:
@@ -378,16 +379,34 @@ If the archives are gone, recreate the standby with RMAN duplicate instead.
 
 ## With Data Guard Broker
 
-If the configuration is broker-managed, Phases 3 and 5 collapse into two commands:
+If the configuration is broker-managed, do not use the SQL commands of Phases 2, 3 and 5.
+Connect with `dgmgrl sys@<primary_alias>` and use these instead:
+
+| Phase | Command |
+|---|---|
+| 2 – stop apply | `EDIT DATABASE 'PRODDB_S2' SET STATE='APPLY-OFF';` |
+| 3 – stop transport | `EDIT DATABASE 'PRODDB_S2' SET PROPERTY LogShipping='OFF';`<br>`DISABLE DATABASE 'PRODDB_S2';` |
+| 5 – remove, only after the soak period | `REMOVE DATABASE 'PRODDB_S2';` |
+
+`DISABLE DATABASE` alone does **not** stop redo transport: it only stops the broker from
+managing the member, and the primary keeps shipping. `LogShipping='OFF'` is what defers
+the destination.
+
+Phases 1, 4 and 6 stay the same. Until `REMOVE DATABASE`, the way back is to start the
+node (`startup mount`), wait a few seconds for its broker process, and run:
 
 ```
-DGMGRL> disable database 'PRODDB_S2';
-DGMGRL> remove database 'PRODDB_S2';
+ENABLE DATABASE 'PRODDB_S2';
+EDIT DATABASE 'PRODDB_S2' SET PROPERTY LogShipping='ON';
+EDIT DATABASE 'PRODDB_S2' SET STATE='APPLY-ON';
 ```
+
+`ENABLE DATABASE` does not restart apply by itself; the member stays in `APPLY-OFF`.
 
 The broker updates `log_archive_dest_n`, `log_archive_config` and `fal_server` on
 every remaining member itself, which eliminates the asymmetry risk described below.
-Phases 1, 2, 4 and 6 still apply.
+If Fast-Start Failover is enabled and this node is its target, change the target or
+disable Fast-Start Failover first.
 
 ---
 
@@ -403,7 +422,7 @@ entries on the primary. Harmless under `MAXIMUM PERFORMANCE`, disruptive under
 Every member must be cleaned, not just the primary.
 
 **`APPLIED ON ALL STANDBY` deletion policy.** Silently prevents archive reclamation
-once one standby leaves the configuration, filling the FRA and stalling apply.
+once one standby stops applying, fills the FRA and in the end stops the primary.
 
 **Assuming the rollback window is open indefinitely.** It closes when the primary
 reclaims the archived logs needed to close the gap.

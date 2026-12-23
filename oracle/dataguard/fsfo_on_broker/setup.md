@@ -2,7 +2,7 @@
 
 This document adds Data Guard Broker, Fast-Start Failover (FSFO) and an Observer to an **existing, manually managed** physical standby configuration, **online**: the primary stays open and applications keep working throughout.
 
-Complete [Phase 1 — Pre-Checks](broker_fsfo_01_prechecks.md) first.
+Complete [Phase 1 — Pre-Checks](prechecks.md) first.
 
 | Phase | Content | Impact |
 |---|---|---|
@@ -429,7 +429,6 @@ The third test uses the lowercase alias because the broker stores connect identi
 ```bash
 cat > /home/oracle/start_observer.sh <<'EOF'
 #!/bin/bash
-# Starts the FSFO observer using the wallet; connects to whichever database is reachable.
 . ~/.bash_profile
 cd /u01/app/oracle/observer
 for db in ORCL_DG1 ORCL_DG2; do
@@ -640,4 +639,4 @@ and on the observer host as root: `systemctl disable --now dg-observer`.
 
 ---
 
-*Previous: [Phase 1 — Pre-Checks](broker_fsfo_01_prechecks.md) · Next: Phase 7 — Failover test and reinstatement*
+*Previous: [Phase 1 — Pre-Checks](prechecks.md) · Next: [Phase 7 — Failover test and reinstatement](failover_test.md)*

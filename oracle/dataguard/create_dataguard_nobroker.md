@@ -69,44 +69,20 @@ lsnrctl start
 lsnrctl status
 ```
 
-### 1.5 Clean Up Stale Configuration (Both Nodes)
+### 1.5 Check for Leftovers of the Same Name (Both Nodes)
 
-If any previous Oracle databases existed on these servers, clean them up:
+Only needed if a database with the **same name** existed on these servers before. First look at what is there:
 
 ```bash
-# Remove stale admin directories
-rm -rf $ORACLE_BASE/admin/*
-
-# Check for and remove leftover dbs files (spfile, orapw, init)
-ls -la $ORACLE_HOME/dbs/
-
-# Clean oratab — will be re-populated automatically
-# On oracle1 (as root):
-sudo bash -c "cat > /etc/oratab << 'EOF'
-#
-EOF"
-
-# On oracle2 (as root):
-sudo bash -c "cat > /etc/oratab << 'EOF'
-#
-EOF"
+ps -ef | grep [p]mon
+grep -v '^#' /etc/oratab
+ls -ld $ORACLE_BASE/admin/PRIDB* $ORACLE_BASE/oradata/PRIDB* $ORACLE_HOME/dbs/*PRIDB*
+grep -n -i pridb $ORACLE_HOME/network/admin/*.ora
 ```
 
-> ⚠️ **Fix:** If oracle2's `listener.ora` contains a static `SID_LIST_LISTENER` entry from a previous database, remove it. Replace with a clean listener.ora:
->
-> ```bash
-> cat > $ORACLE_HOME/network/admin/listener.ora << 'EOF'
-> LISTENER =
->   (DESCRIPTION_LIST =
->     (DESCRIPTION =
->       (ADDRESS = (PROTOCOL = TCP)(HOST = oracle2.localdomain)(PORT = 1521))
->     )
->   )
->
-> ADR_BASE_LISTENER = /u01/app/oracle
-> EOF
-> lsnrctl reload
-> ```
+If an old, no longer needed `PRIDB` or `PRIDBSTBY` shows up, remove **only those entries and files**.
+
+> ⚠️ **Do not empty `/etc/oratab`, `$ORACLE_BASE/admin` or the network files.** Other databases on the same server use them too: `dbstart`, `oraenv` and backup scripts read `/etc/oratab`, and an instance whose `adump` directory is missing does not start (`ORA-09925`).
 
 ---
 
@@ -114,7 +90,7 @@ EOF"
 
 > Run on **oracle1 only** as the `oracle` user.
 
-> ⚠️ **Fix:** Before running DBCA, ensure `/etc/oratab` does NOT already contain a `PRIDB` entry — DBCA checks oratab to detect existing SIDs. If it does, blank the file first (DBCA will re-add it automatically).
+> ⚠️ **Fix:** Before running DBCA, ensure `/etc/oratab` does NOT already contain a `PRIDB` entry — DBCA checks oratab to detect existing SIDs. If a leftover entry exists, delete that line only (DBCA will add it again).
 
 ```bash
 dbca -silent \
@@ -185,16 +161,18 @@ We have 3 online redo log groups (200MB each), so we need 4 SRL groups.
 
 ```bash
 sqlplus -s / as sysdba << 'EOF'
-ALTER DATABASE ADD STANDBY LOGFILE GROUP 4 '/u01/app/oracle/oradata/PRIDB/srl_redo04.log' SIZE 200M;
-ALTER DATABASE ADD STANDBY LOGFILE GROUP 5 '/u01/app/oracle/oradata/PRIDB/srl_redo05.log' SIZE 200M;
-ALTER DATABASE ADD STANDBY LOGFILE GROUP 6 '/u01/app/oracle/oradata/PRIDB/srl_redo06.log' SIZE 200M;
-ALTER DATABASE ADD STANDBY LOGFILE GROUP 7 '/u01/app/oracle/oradata/PRIDB/srl_redo07.log' SIZE 200M;
+ALTER DATABASE ADD STANDBY LOGFILE THREAD 1 GROUP 4 '/u01/app/oracle/oradata/PRIDB/srl_redo04.log' SIZE 200M;
+ALTER DATABASE ADD STANDBY LOGFILE THREAD 1 GROUP 5 '/u01/app/oracle/oradata/PRIDB/srl_redo05.log' SIZE 200M;
+ALTER DATABASE ADD STANDBY LOGFILE THREAD 1 GROUP 6 '/u01/app/oracle/oradata/PRIDB/srl_redo06.log' SIZE 200M;
+ALTER DATABASE ADD STANDBY LOGFILE THREAD 1 GROUP 7 '/u01/app/oracle/oradata/PRIDB/srl_redo07.log' SIZE 200M;
 
-SELECT group#, bytes/1024/1024 AS size_mb, status FROM v$standby_log;
+SELECT group#, thread#, bytes/1024/1024 AS size_mb, status FROM v$standby_log;
 EOF
 ```
 
-Expected: 4 rows with status `UNASSIGNED`.
+Expected: 4 rows with `THREAD# = 1` and status `UNASSIGNED`.
+
+> Always give the `THREAD` clause. Without it the groups are created with `THREAD# = 0`, and the broker later reports `Insufficient SRLs` in `VALIDATE DATABASE`.
 
 ### 3.3 Restart to Apply SPFILE Changes
 
@@ -213,8 +191,11 @@ EOF
 
 ### 4.1 Configure tnsnames.ora (Both Nodes — Identical)
 
+Append the two aliases; `>>` keeps the entries that are already in the file. If the aliases exist, edit them instead of adding them twice.
+
 ```bash
-cat > $ORACLE_HOME/network/admin/tnsnames.ora << 'EOF'
+cp -p $ORACLE_HOME/network/admin/tnsnames.ora $ORACLE_HOME/network/admin/tnsnames.ora.bak_$(date +%Y%m%d)
+cat >> $ORACLE_HOME/network/admin/tnsnames.ora << 'EOF'
 PRIDB =
   (DESCRIPTION =
     (ADDRESS = (PROTOCOL = TCP)(HOST = oracle1.localdomain)(PORT = 1521))
@@ -302,18 +283,19 @@ EOF
 
 ### 5.3 Add Static Listener Entry on oracle2
 
-A physical standby in NOMOUNT/MOUNT state does not register dynamically with the listener. A static entry is required so RMAN can connect to the auxiliary instance.
+An instance in `NOMOUNT` registers with the listener, but its service has status `BLOCKED`, and a connection through it fails with `ORA-12528`. RMAN also has to connect while the auxiliary instance is down and being restarted. Both need a static entry.
+
+Look at the current file first:
 
 ```bash
 # On oracle2
-cat > $ORACLE_HOME/network/admin/listener.ora << 'EOF'
-LISTENER =
-  (DESCRIPTION_LIST =
-    (DESCRIPTION =
-      (ADDRESS = (PROTOCOL = TCP)(HOST = oracle2.localdomain)(PORT = 1521))
-    )
-  )
+cp -p $ORACLE_HOME/network/admin/listener.ora $ORACLE_HOME/network/admin/listener.ora.bak_$(date +%Y%m%d)
+cat $ORACLE_HOME/network/admin/listener.ora
+```
 
+If there is no `SID_LIST_LISTENER` block, append this one and leave the rest of the file as it is:
+
+```
 SID_LIST_LISTENER =
   (SID_LIST =
     (SID_DESC =
@@ -322,10 +304,11 @@ SID_LIST_LISTENER =
       (SID_NAME = PRIDBSTBY)
     )
   )
+```
 
-ADR_BASE_LISTENER = /u01/app/oracle
-EOF
+> ⚠️ If the block **already exists**, add only the `SID_DESC` part inside its `SID_LIST`. With two `SID_LIST_LISTENER` blocks the listener uses the last one and drops the first **without any error**.
 
+```bash
 lsnrctl reload
 lsnrctl status
 ```
@@ -345,7 +328,7 @@ Expected: `PRIDBSTBY` / `STARTED`
 
 > Run on **oracle1 only**. This copies all datafiles live over the network — takes 10–30 minutes depending on DB size.
 
-> ⚠️ **Note on RMAN SPFILE SET parameters:** In Oracle 19c, the RMAN `SPFILE SET` clause only accepts a limited set of recognised parameter names. Parameters like `LOG_ARCHIVE_DEST_STATE_1`, `FAL_SERVER`, `FAL_CLIENT`, `STANDBY_FILE_MANAGEMENT`, and `LOG_ARCHIVE_MAX_PROCESSES` are **not** accepted by the SPFILE SET clause and will cause a syntax error. Set these via `ALTER SYSTEM` after the duplicate completes instead.
+> ⚠️ **Quote every value in the `SPFILE SET` clause.** `SET LOG_ARCHIVE_DEST_STATE_1=ENABLE` stops with `RMAN-01009: syntax error: found "identifier"`; `SET LOG_ARCHIVE_DEST_STATE_1='ENABLE'` works. Parameters that are not listed are copied from the primary's spfile.
 
 ```bash
 # On oracle1
@@ -384,13 +367,13 @@ Expected final output: `Finished Duplicate Db at ...`
 export ORACLE_SID=PRIDBSTBY
 sqlplus -s / as sysdba << 'EOF'
 -- These may already exist (duplicated by RMAN) — ORA-01184 is safe to ignore
-ALTER DATABASE ADD STANDBY LOGFILE GROUP 4 '/u01/app/oracle/oradata/PRIDB/srl_redo04.log' SIZE 200M;
-ALTER DATABASE ADD STANDBY LOGFILE GROUP 5 '/u01/app/oracle/oradata/PRIDB/srl_redo05.log' SIZE 200M;
-ALTER DATABASE ADD STANDBY LOGFILE GROUP 6 '/u01/app/oracle/oradata/PRIDB/srl_redo06.log' SIZE 200M;
-ALTER DATABASE ADD STANDBY LOGFILE GROUP 7 '/u01/app/oracle/oradata/PRIDB/srl_redo07.log' SIZE 200M;
+ALTER DATABASE ADD STANDBY LOGFILE THREAD 1 GROUP 4 '/u01/app/oracle/oradata/PRIDB/srl_redo04.log' SIZE 200M;
+ALTER DATABASE ADD STANDBY LOGFILE THREAD 1 GROUP 5 '/u01/app/oracle/oradata/PRIDB/srl_redo05.log' SIZE 200M;
+ALTER DATABASE ADD STANDBY LOGFILE THREAD 1 GROUP 6 '/u01/app/oracle/oradata/PRIDB/srl_redo06.log' SIZE 200M;
+ALTER DATABASE ADD STANDBY LOGFILE THREAD 1 GROUP 7 '/u01/app/oracle/oradata/PRIDB/srl_redo07.log' SIZE 200M;
 
 -- Start real-time redo apply
-ALTER DATABASE RECOVER MANAGED STANDBY DATABASE USING CURRENT LOGFILE DISCONNECT FROM SESSION;
+ALTER DATABASE RECOVER MANAGED STANDBY DATABASE DISCONNECT FROM SESSION;
 EOF
 ```
 
@@ -482,7 +465,7 @@ EOF
 
 ```bash
 sqlplus -s / as sysdba << 'EOF'
-ALTER DATABASE RECOVER MANAGED STANDBY DATABASE USING CURRENT LOGFILE DISCONNECT FROM SESSION;
+ALTER DATABASE RECOVER MANAGED STANDBY DATABASE DISCONNECT FROM SESSION;
 EOF
 ```
 
@@ -503,50 +486,17 @@ sqlplus -s / as sysdba << 'EOF'
 ALTER DATABASE RECOVER MANAGED STANDBY DATABASE CANCEL;
 ALTER DATABASE OPEN READ ONLY;
 -- To resume real-time apply in read-only mode:
-ALTER DATABASE RECOVER MANAGED STANDBY DATABASE USING CURRENT LOGFILE DISCONNECT FROM SESSION;
+ALTER DATABASE RECOVER MANAGED STANDBY DATABASE DISCONNECT FROM SESSION;
 EOF
 ```
 
 ---
 
-## Switchover Procedure (Planned Role Reversal)
+## Switchover and Failover
 
-### Step 1 — Verify Standby is Ready (on Primary)
-
-```bash
-sqlplus -s / as sysdba << 'EOF'
-SELECT switchover_status FROM v$database;
-EOF
-```
-
-Expected: `TO STANDBY` or `SESSIONS ACTIVE`
-
-### Step 2 — Switch Primary to Standby Role (on oracle1)
-
-```bash
-sqlplus -s / as sysdba << 'EOF'
-ALTER DATABASE COMMIT TO SWITCHOVER TO PHYSICAL STANDBY WITH SESSION SHUTDOWN;
-SHUTDOWN ABORT;
-STARTUP MOUNT;
-EOF
-```
-
-### Step 3 — Switch Standby to Primary Role (on oracle2)
-
-```bash
-sqlplus -s / as sysdba << 'EOF'
-ALTER DATABASE COMMIT TO SWITCHOVER TO PRIMARY WITH SESSION SHUTDOWN;
-ALTER DATABASE OPEN;
-EOF
-```
-
-### Step 4 — Start Apply on New Standby (on oracle1)
-
-```bash
-sqlplus -s / as sysdba << 'EOF'
-ALTER DATABASE RECOVER MANAGED STANDBY DATABASE USING CURRENT LOGFILE DISCONNECT FROM SESSION;
-EOF
-```
+- Planned role change: [switchover/nobroker.md](switchover/nobroker.md)
+- Primary is lost: [failover/nobroker.md](failover/nobroker.md)
+- To hand the configuration over to the broker: [enable_dgbroker.md](enable_dgbroker.md)
 
 ---
 
@@ -554,12 +504,12 @@ EOF
 
 | Error | Cause | Fix |
 |---|---|---|
-| `[FATAL] DBT-10317 Specified SID Name already exists` | `/etc/oratab` contains a pre-existing entry for the SID | Blank `/etc/oratab` before running DBCA; it will re-add the entry automatically |
-| `RMAN-01009: syntax error: found "identifier" ENABLE` | `LOG_ARCHIVE_DEST_STATE_*`, `FAL_SERVER`, `FAL_CLIENT` etc. are not valid in RMAN SPFILE SET clause | Remove unsupported parameters from RMAN command; set them via `ALTER SYSTEM` after duplicate |
+| `[FATAL] DBT-10317 Specified SID Name already exists` | `/etc/oratab` contains a pre-existing entry for the SID | Delete only that SID's line from `/etc/oratab`; DBCA adds it again |
+| `RMAN-01009: syntax error: found "identifier"` … `the bad identifier was: ENABLE` | Unquoted value in the `SPFILE SET` clause | Put the value in single quotes: `SET LOG_ARCHIVE_DEST_STATE_1='ENABLE'` |
 | `ORA-01261: db_recovery_file_dest destination string cannot be translated` | `/u01/app/oracle/fast_recovery_area` does not exist on oracle2 | `mkdir -p /u01/app/oracle/fast_recovery_area` on oracle2 before RMAN duplicate |
 | `ORA-09925: Unable to create audit trail file` | `audit_file_dest` directory does not exist on oracle2 | `mkdir -p /u01/app/oracle/admin/PRIDB/adump` AND `mkdir -p /u01/app/oracle/admin/PRIDBSTBY/adump` on oracle2; also add `SET AUDIT_FILE_DEST='/u01/app/oracle/admin/PRIDBSTBY/adump'` to RMAN SPFILE SET clause |
 | `ORA-01184: logfile group already exists` during SRL creation on standby | RMAN Active Duplicate already duplicated the SRLs from the primary | Safe to ignore — SRLs are already present |
-| Listener shows `The listener supports no services` on oracle2 | Physical standby in MOUNTED state does not dynamically register | Add static `SID_LIST_LISTENER` entry to oracle2's `listener.ora` permanently |
+| `ORA-12528` or `ORA-12514` when connecting to the auxiliary instance | In `NOMOUNT` the dynamic service is `BLOCKED`; when the instance is down there is no dynamic service at all | Add the static `SID_LIST_LISTENER` entry on oracle2 (5.3) |
 | `lsnrctl status` or `ssh` hangs indefinitely | Firewall blocking port 1521 or 22 | Open ports via `firewall-cmd` and verify connectivity with `nc -zv` |
 
 ---

@@ -32,7 +32,10 @@ Oracle version : 19c
 Data Guard     : Physical standby
 RAC            : No
 Broker         : Not required for this service model
+Database type  : Non-CDB
 ```
+
+> **CDB:** the procedure below does not work as written in a multitenant database. The service has to be created and started inside the PDB, while an `AFTER DB_ROLE_CHANGE` trigger can only be created in `CDB$ROOT` (`ORA-65069` in a PDB).
 
 ---
 
@@ -241,6 +244,12 @@ AS
     v_open_mode  v$database.open_mode%TYPE;
     v_count      number;
 
+    PROCEDURE log_error(p_action varchar2, p_service_name varchar2) IS
+    BEGIN
+        sys.dbms_system.ksdwrt(2, 'manage_testdb_services: ' || p_action || ' ' ||
+                                  p_service_name || ' failed: ' || SQLERRM);
+    END;
+
     PROCEDURE start_service_if_needed(p_service_name varchar2) IS
     BEGIN
         SELECT count(*)
@@ -253,7 +262,7 @@ AS
         END IF;
     EXCEPTION
         WHEN OTHERS THEN
-            NULL;
+            log_error('start', p_service_name);
     END;
 
     PROCEDURE stop_service_if_needed(p_service_name varchar2) IS
@@ -268,7 +277,7 @@ AS
         END IF;
     EXCEPTION
         WHEN OTHERS THEN
-            NULL;
+            log_error('stop', p_service_name);
     END;
 
 BEGIN
@@ -299,6 +308,12 @@ END;
 /
 ```
 
+An error while starting or stopping a service does not stop the database from opening, but it is written to the alert log. If a service is missing after a role change, look there first:
+
+```bash
+grep -n "manage_testdb_services\|trg_testdb_services" $ORACLE_BASE/diag/rdbms/*/$ORACLE_SID/trace/alert_$ORACLE_SID.log | tail
+```
+
 ---
 
 ## Database Triggers
@@ -319,7 +334,7 @@ BEGIN
     sys.manage_testdb_services;
 EXCEPTION
     WHEN OTHERS THEN
-        NULL;
+        sys.dbms_system.ksdwrt(2, 'trg_testdb_services_startup failed: ' || SQLERRM);
 END;
 /
 ```
@@ -331,7 +346,7 @@ BEGIN
     sys.manage_testdb_services;
 EXCEPTION
     WHEN OTHERS THEN
-        NULL;
+        sys.dbms_system.ksdwrt(2, 'trg_testdb_services_rolechange failed: ' || SQLERRM);
 END;
 /
 ```

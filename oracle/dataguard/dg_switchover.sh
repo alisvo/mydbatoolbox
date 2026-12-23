@@ -1,6 +1,4 @@
 #!/bin/sh
-# Interactive Oracle Data Guard switchover helper.
-# Run on the current primary as the oracle OS user.
 
 set -u
 
@@ -19,7 +17,8 @@ Usage:
   ./dg_switchover.sh
 
 Run this on the current primary as the oracle OS user. The script:
-  1. Confirms the local database is the current primary and open READ WRITE.
+  1. Confirms the local database is the current primary and open READ WRITE,
+     and that no Data Guard Broker configuration manages it.
   2. Runs Data Guard switchover pre-checks.
   3. Asks whether to continue.
   4. Lists standby DB_UNIQUE_NAME targets and asks you to choose one.
@@ -126,6 +125,30 @@ check_local_primary() {
     log "ERROR: local primary is not open READ WRITE. Current open_mode='$open_mode'."
     exit 1
   fi
+
+  broker_members=$(get_broker_members)
+  case "$broker_members" in
+    0) ;;
+    ''|*[!0-9]*)
+      log "ERROR: could not check the Data Guard Broker state: $broker_members"
+      exit 1
+      ;;
+    *)
+      log "ERROR: a Data Guard Broker configuration manages this database. Use DGMGRL instead: SWITCHOVER TO <target>;"
+      exit 1
+      ;;
+  esac
+}
+
+get_broker_members() {
+  query_sql <<'SQL' | clean_value
+SET HEADING OFF FEEDBACK OFF VERIFY OFF PAGESIZE 0 TRIMSPOOL ON
+WHENEVER SQLERROR EXIT SQL.SQLCODE
+SELECT TRIM(TO_CHAR(COUNT(*)))
+FROM v$dg_broker_config
+WHERE (SELECT UPPER(value) FROM v$parameter WHERE name = 'dg_broker_start') = 'TRUE';
+EXIT
+SQL
 }
 
 get_precheck_metrics() {
@@ -184,8 +207,10 @@ EOF
 
   if [ "$metric_switchover_status" = "TO STANDBY" ]; then
     pass_check "primary SWITCHOVER_STATUS is TO STANDBY."
+  elif [ "$metric_switchover_status" = "SESSIONS ACTIVE" ]; then
+    warn_check "primary SWITCHOVER_STATUS is SESSIONS ACTIVE. The switchover disconnects the connected sessions."
   else
-    fail_check "primary SWITCHOVER_STATUS is '$metric_switchover_status'; required value is TO STANDBY."
+    fail_check "primary SWITCHOVER_STATUS is '$metric_switchover_status'; required value is TO STANDBY or SESSIONS ACTIVE."
   fi
 
   if [ "$metric_force_logging" = "YES" ]; then
@@ -316,7 +341,7 @@ WHERE type = 'PHYSICAL'
    OR (
         db_unique_name IS NOT NULL
     AND db_unique_name <> 'NONE'
-    AND db_unique_name <> (SELECT db_unique_name FROM v$database)
+    AND UPPER(db_unique_name) <> (SELECT UPPER(db_unique_name) FROM v$database)
       )
 ORDER BY dest_id;
 
@@ -384,10 +409,10 @@ SQL
 }
 
 known_standbys() {
-  query_sql <<'SQL' | sed '/^$/d;s/^ *//;s/ *$//'
+  standby_rows=$(query_sql <<'SQL'
 SET HEADING OFF FEEDBACK OFF VERIFY OFF PAGESIZE 0 TRIMSPOOL ON
 WHENEVER SQLERROR EXIT SQL.SQLCODE
-SELECT DISTINCT db_unique_name
+SELECT DISTINCT UPPER(db_unique_name)
 FROM v$archive_dest_status
 WHERE type = 'PHYSICAL'
   AND status = 'VALID'
@@ -397,10 +422,12 @@ WHERE type = 'PHYSICAL'
   AND database_mode IN ('OPEN_READ-ONLY', 'MOUNTED-STANDBY')
   AND db_unique_name IS NOT NULL
   AND db_unique_name <> 'NONE'
-  AND db_unique_name <> (SELECT db_unique_name FROM v$database)
-ORDER BY db_unique_name;
+  AND UPPER(db_unique_name) <> (SELECT UPPER(db_unique_name) FROM v$database)
+ORDER BY 1;
 EXIT
 SQL
+) || return 1
+  printf '%s\n' "$standby_rows" | tr -d '\r' | sed 's/^ *//;s/ *$//;/^$/d'
 }
 
 choose_target() {
@@ -426,8 +453,8 @@ choose_target() {
   case "$selection" in
     '' )
       rm -f "$targets_file"
-      printf '\n'
-      return
+      printf '%s\n' "ERROR: no target was entered." | tee -a "$LOG_FILE" >&2
+      return 2
       ;;
     *[!0-9]* )
       chosen=$(awk -v requested="$selection" 'toupper($0) == toupper(requested) { print; exit }' "$targets_file")
@@ -459,7 +486,7 @@ SELECT status || '|' ||
        NVL(error, 'NONE')
 FROM v\$archive_dest_status
 WHERE type = 'PHYSICAL'
-  AND db_unique_name = UPPER('$target_name')
+  AND UPPER(db_unique_name) = UPPER('$target_name')
   AND ROWNUM = 1;
 EXIT
 SQL

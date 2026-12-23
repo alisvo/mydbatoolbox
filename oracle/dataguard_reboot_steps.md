@@ -15,21 +15,31 @@ Son redo'yu gönder ve standby'ın senkron olduğunu doğrula:
 -- Primary
 ALTER SYSTEM ARCHIVE LOG CURRENT;
 
-SELECT THREAD#, MAX(SEQUENCE#) FROM V$ARCHIVED_LOG GROUP BY THREAD#;
+SELECT THREAD#, MAX(SEQUENCE#) FROM V$ARCHIVED_LOG
+ WHERE RESETLOGS_CHANGE# = (SELECT RESETLOGS_CHANGE# FROM V$DATABASE)
+ GROUP BY THREAD#;
 ```
 
 ```sql
--- Standby: primary'deki değer ile aynı olmalı
-SELECT THREAD#, MAX(SEQUENCE#) FROM V$ARCHIVED_LOG WHERE APPLIED = 'YES' GROUP BY THREAD#;
+-- Standby: primary'deki değer ile aynı olmalı (birkaç saniye bekleyin)
+SELECT THREAD#, MAX(SEQUENCE#) FROM V$ARCHIVED_LOG
+ WHERE APPLIED IN ('YES', 'IN-MEMORY')
+   AND RESETLOGS_CHANGE# = (SELECT RESETLOGS_CHANGE# FROM V$DATABASE)
+ GROUP BY THREAD#;
 ```
+
+> Real-time apply'da en son arşivlenen log `APPLIED = 'IN-MEMORY'` görünür: uygulanmıştır, henüz datafile'lara yazılmamıştır. Yalnızca `'YES'` sayılırsa standby senkronken bile 1 geride görünür.
 
 ## 2. Primary'yi Kapat
 
+Standby bu sırada **açık ve apply çalışır durumda** olmalıdır. `SHUTDOWN IMMEDIATE` kalan redo'yu standby'a gönderip kapanır.
+
 ```sql
-ALTER SYSTEM SET log_archive_dest_state_2 = 'DEFER' SCOPE=BOTH;
 SHUTDOWN IMMEDIATE;
 EXIT;
 ```
+
+> Kapatmadan önce `log_archive_dest_state_2` `DEFER` yapılmaz: `DEFER` ile kapanış arasında üretilen redo standby'a gitmez. Bakım sırasında primary açılamazsa o redo kaybedilir.
 
 ```bash
 lsnrctl stop
@@ -75,7 +85,7 @@ ALTER DATABASE RECOVER MANAGED STANDBY DATABASE DISCONNECT FROM SESSION;
 EXIT;
 ```
 
-## 6. Primary'yi Aç ve Log Shipping'i Etkinleştir
+## 6. Primary'yi Aç
 
 ```bash
 lsnrctl start
@@ -84,7 +94,6 @@ lsnrctl start
 ```sql
 STARTUP;
 ALTER SYSTEM REGISTER;
-ALTER SYSTEM SET log_archive_dest_state_2 = 'ENABLE' SCOPE=BOTH;
 ALTER SYSTEM ARCHIVE LOG CURRENT;
 EXIT;
 ```
@@ -98,7 +107,9 @@ EXIT;
 ```sql
 SELECT DEST_ID, STATUS, ERROR FROM V$ARCHIVE_DEST_STATUS WHERE DEST_ID = 2;   -- STATUS = VALID, ERROR boş
 
-SELECT THREAD#, MAX(SEQUENCE#) FROM V$ARCHIVED_LOG GROUP BY THREAD#;
+SELECT THREAD#, MAX(SEQUENCE#) FROM V$ARCHIVED_LOG
+ WHERE RESETLOGS_CHANGE# = (SELECT RESETLOGS_CHANGE# FROM V$DATABASE)
+ GROUP BY THREAD#;
 ```
 
 **Standby:**
@@ -110,7 +121,10 @@ SELECT NAME, ROLE, ACTION, THREAD#, SEQUENCE#
   FROM V$DATAGUARD_PROCESS
  WHERE NAME LIKE 'MRP%';
 
-SELECT THREAD#, MAX(SEQUENCE#) FROM V$ARCHIVED_LOG WHERE APPLIED = 'YES' GROUP BY THREAD#;
+SELECT THREAD#, MAX(SEQUENCE#) FROM V$ARCHIVED_LOG
+ WHERE APPLIED IN ('YES', 'IN-MEMORY')
+   AND RESETLOGS_CHANGE# = (SELECT RESETLOGS_CHANGE# FROM V$DATABASE)
+ GROUP BY THREAD#;
 
 SELECT NAME, VALUE, TIME_COMPUTED FROM V$DATAGUARD_STATS
  WHERE NAME IN ('transport lag', 'apply lag');
@@ -126,7 +140,7 @@ Beklenen:
 | `DATABASE_ROLE` | `PHYSICAL STANDBY` |
 | `OPEN_MODE` | `MOUNTED` (ADG ile `READ ONLY WITH APPLY`) |
 | MRP0 `ACTION` | `APPLYING_LOG` veya `IDLE` (yeni redo bekliyor) |
-| Applied sequence | Primary ile aynı (veya 1 geride) |
+| Applied sequence | Primary ile aynı |
 | transport / apply lag | `+00 00:00:00` civarı |
 
 ---
@@ -136,14 +150,14 @@ Beklenen:
 | Adım | Primary | Standby |
 |---|---|---|
 | Kapatma öncesi | `ARCHIVE LOG CURRENT` + senkron kontrolü | – |
-| Kapatma (sıra) | 1. `dest_state_2=DEFER`, `SHUTDOWN IMMEDIATE`, `lsnrctl stop` | 2. MRP `CANCEL`, `SHUTDOWN IMMEDIATE`, `lsnrctl stop` |
+| Kapatma (sıra) | 1. `SHUTDOWN IMMEDIATE`, `lsnrctl stop` | 2. MRP `CANCEL`, `SHUTDOWN IMMEDIATE`, `lsnrctl stop` |
 | OS reboot | ✓ | ✓ |
-| Açılış (sıra) | 2. `lsnrctl start`, `STARTUP`, `dest_state_2=ENABLE` | 1. `lsnrctl start`, `STARTUP MOUNT`, [ADG] `OPEN READ ONLY`, MRP `DISCONNECT` |
+| Açılış (sıra) | 2. `lsnrctl start`, `STARTUP` | 1. `lsnrctl start`, `STARTUP MOUNT`, [ADG] `OPEN READ ONLY`, MRP `DISCONNECT` |
 
 ## Notlar
 
 - **Kapatma sırası:** Primary önce kapatılır; standby kapanmadan önce primary'nin son redo'sunu almış olur.
-- **Açılış sırası:** Standby önce açılır; primary'de shipping `ENABLE` edildiğinde redo alıp uygulamaya hazır olur. (Shipping `DEFER` ile kapatıldığı için primary önce açılsa da sorun olmaz, `ENABLE` standby hazır olduktan sonra yapılmalıdır.)
+- **Açılış sırası:** Standby önce açılır; primary açıldığında redo alıp uygulamaya hazır olur. Primary önce açılırsa da sorun olmaz: standby gelene kadar hedef hata gösterir, sonra eksik log'lar kendiliğinden tamamlanır.
 - `SHUTDOWN ABORT` sadece son çare; bir sonraki açılışta instance recovery gerektirir.
 - `USING CURRENT LOGFILE` 12.1'den itibaren deprecated; real-time apply standby redo log (SRL) varsa varsayılan olarak çalışır.
 - `V$MANAGED_STANDBY` 12.2'den itibaren deprecated; yerine `V$DATAGUARD_PROCESS` kullanılır.

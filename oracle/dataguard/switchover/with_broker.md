@@ -11,12 +11,9 @@ Switchover işlemine başlamadan önce Data Guard yapısının sağlıklı oldu�
 ### 1.1. DGMGRL Aracına Bağlanma
 Primary veya Standby sunucularından birinde terminal üzerinden Data Guard Broker komut satırına bağlanılır.
 ```bash
-# İşletim sistemi kullanıcısı (oracle) ile doğrudan bağlanmak için:
-dgmgrl /
-
-# Veya TNS ile bağlanmak için:
-dgmgrl sys/<sifre>@<primary_tns_name>
+dgmgrl sys@<primary_tns_name>
 ```
+> `dgmgrl /` kullanmayın. İşletim sistemi yetkisi yalnızca yerel veritabanında geçerlidir; switchover sırasında DGMGRL'in diğer veritabanına da ağ üzerinden bağlanıp eski primary'yi yeniden başlatması gerekir. `/` ile bu bağlantı `ORA-01017` verir ve eski primary kapalı kalabilir.
 
 ### 1.2. Konfigürasyon Durumunu Kontrol Etme
 Genel yapının durumunu görmek için aşağıdaki komut çalıştırılır. Beklenen çıktı **`SUCCESS`** olmalıdır.
@@ -54,10 +51,10 @@ DGMGRL> SWITCHOVER TO <standby_db_name>;
 
 > **İşlem Sırasında Arka Planda Neler Olur?**
 > Broker otomatik olarak:
-> 1. Eski primary veritabanını kapatır ve Standby (Mount) modunda geri açar.
-> 2. Kalan tüm logları eski primary'den yeni primary'ye taşır ve uygular.
-> 3. Eski standby veritabanını Primary rolüne çeker ve (Open) modunda açar.
-> 4. Veri akışını (Redo Transport) yeni primary'den yeni standby'a doğru tersine çevirir.
+> 1. Primary'yi standby rolüne geçirir ve kalan redo'yu hedefe gönderir.
+> 2. Hedef standby kalan redo'yu uygular, Primary rolüne geçer ve açılır.
+> 3. Eski primary'yi statik `_DGMGRL` listener kaydı üzerinden yeniden başlatır; artık standby'dır.
+> 4. Redo akışını tersine çevirir ve yeni standby'da apply'ı başlatır.
 
 ---
 

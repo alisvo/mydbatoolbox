@@ -79,9 +79,9 @@ ALTER DATABASE DATAFILE 'datafile-name' ONLINE;
 ```
 
 ### 1.6. Redo Log ve Standby Redo Log Kontrolleri
-* **Primary Redo Log Kontrolü:** Statü `INACTIVE`, `ACTIVE` ya da `CURRENT` olmalıdır. Farklı bir durumda log dosyası silinip gerekirse yeniden oluşturulmalıdır.
+* **Primary Redo Log Kontrolü:** Statü normalde `INACTIVE`, `ACTIVE`, `CURRENT` ya da `UNUSED` (yeni eklenmiş, henüz kullanılmamış) olur. `v$logfile.status` sütununda `INVALID` veya `STALE` görünüyorsa alert log incelenir. `CURRENT` ve `ACTIVE` gruplar silinmez.
 ```sql
-SELECT a.thread#, a.group#, a.bytes, a.blocksize, b.type, a.status, b.member 
+SELECT a.thread#, a.group#, a.bytes, a.blocksize, b.type, a.status, b.status AS file_status, b.member 
 FROM v$log a, v$logfile b 
 WHERE a.group# = b.group#;
 ```
@@ -111,10 +111,16 @@ Primary veritabanı üzerinde GAP kontrolü gerçekleştirilir:
 SELECT STATUS, GAP_STATUS FROM V$ARCHIVE_DEST_STATUS WHERE DEST_ID = 2;
 SELECT STATUS, GAP_STATUS FROM V$ARCHIVE_DEST_STATUS WHERE DEST_ID = 3;
 ```
-> **GAP Tespit Edilirse:** Standby tarafında MRP kapatılır ve gecikmesiz (`NODELAY`) olarak yeniden başlatılır:
+> **GAP Tespit Edilirse:** Standby'da eksik log'lara bakılır:
+> ```sql
+> SELECT thread#, low_sequence#, high_sequence# FROM v$archive_gap;
+> ```
+> Eksik log'lar primary'de duruyorsa FAL bunları kendiliğinden çeker; `fal_server` ve ağ bağlantısı kontrol edilir. Primary'de yoksa yedekten geri getirilir. GAP kapanmadan switchover yapılmaz.
+>
+> Apply bilerek geciktiriliyorsa (`DELAY`), gecikme switchover öncesinde kaldırılır:
 > ```sql
 > ALTER DATABASE RECOVER MANAGED STANDBY DATABASE CANCEL;
-> ALTER DATABASE RECOVER MANAGED STANDBY DATABASE NODELAY;
+> ALTER DATABASE RECOVER MANAGED STANDBY DATABASE NODELAY DISCONNECT;
 > ```
 
 ### 1.9. Guarantee Restore Point Oluşturulması
@@ -122,16 +128,26 @@ Olası bir aksilikte geri dönebilmek amacıyla Primary ve Standby üzerinde ger
 ```sql
 -- Force Logging Kontrolü (Açık değilse açılmalıdır)
 SELECT force_logging FROM v$database;
-
--- Süreç izleme
-SELECT PROCESS, STATUS, THREAD#, SEQUENCE#, BLOCK#, BLOCKS FROM V$MANAGED_STANDBY;
-
--- Restore Point Oluşturma
-CREATE RESTORE POINT switchover_bkp GUARANTEE FLASHBACK DATABASE;
-
--- Kontrol Sorgusu
-SELECT NAME, SCN, TIME, GUARANTEE_FLASHBACK_DATABASE FROM V$RESTORE_POINT;
 ```
+
+Önce **standby**, sonra **primary** üzerinde oluşturulur. Standby'da apply çalışırken komut `ORA-38784` / `ORA-01153` verir, bu yüzden apply kısa süre durdurulur:
+```sql
+-- Standby
+ALTER DATABASE RECOVER MANAGED STANDBY DATABASE CANCEL;
+CREATE RESTORE POINT switchover_bkp GUARANTEE FLASHBACK DATABASE;
+ALTER DATABASE RECOVER MANAGED STANDBY DATABASE DISCONNECT;
+```
+```sql
+-- Primary
+CREATE RESTORE POINT switchover_bkp GUARANTEE FLASHBACK DATABASE;
+```
+```sql
+-- Her ikisinde kontrol
+SELECT name, scn, time, guarantee_flashback_database FROM v$restore_point;
+```
+> 19c, primary'de oluşturulan restore point'i standby'a `SWITCHOVER_BKP_PRIMARY` adıyla kendisi de kopyalar. Bu kopya **garantili değildir**, standby'da yukarıdaki komutun yerini tutmaz.
+
+> **DİKKAT:** Guarantee restore point silinene kadar flashback log'ları tutulur. FRA dolarsa primary durur. İş bitince mutlaka silinir: [3.4](#34-restore-pointlerin-silinmesi).
 
 ### 1.10. Temp File Bilgilerinin Alınması
 Primary taraftaki temp file'ların karşı tarafta da eksiksiz oluşturulabilmesi için mevcut yapı listelenir:
@@ -211,4 +227,15 @@ SELECT name, role, instance, thread#, sequence#, action FROM gv$dataguard_proces
 
 ### 3.3. Veri Akış Testi (Opsiyonel)
 Veri akışının sağlıklı çalıştığından emin olmak adına, Primary üzerinde geçici bir test tablosu oluşturulup içerisine kayıt girilebilir ve bu kaydın Standby tarafına yansıdığı gözlemlenebilir.
+
+### 3.4. Restore Point'lerin Silinmesi
+Switchover'dan geri dönülmeyeceğine karar verildiğinde 1.9'da oluşturulan restore point **iki veritabanında da** silinir:
+```sql
+DROP RESTORE POINT switchover_bkp;
+
+SELECT name, guarantee_flashback_database FROM v$restore_point;
+```
+Standby'da silmek için apply'ı durdurmak gerekmez. Sorguda `SWITCHOVER_BKP_PRIMARY` kalmışsa o da aynı komutla silinir:
+```sql
+DROP RESTORE POINT switchover_bkp_primary;
 ```

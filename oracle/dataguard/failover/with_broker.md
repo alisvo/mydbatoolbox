@@ -8,9 +8,14 @@ Failover işlemi, Primary sunucuya erişilemediği veya veritabanının kurtarı
 Primary sunucu çöktüğü için işlemleri **Standby sunucusu** üzerinden gerçekleştireceğiz. Terminal üzerinden Data Guard Broker komut satırına bağlanılır.
 
 ```bash
-# İşletim sistemi kullanıcısı (oracle) ile:
-dgmgrl /
+dgmgrl sys@<standby_tns_name>
 ```
+
+> Her zaman kullanıcı ve TNS adıyla bağlanın, `dgmgrl /` kullanmayın. `/` ile yapılan bağlantıda DGMGRL diğer veritabanına bağlanacak şifreyi bilmez ve `REINSTATE` gibi işlemler `ORA-01017` ile durabilir.
+
+> **Fast-Start Failover açıksa** önce `SHOW FAST_START FAILOVER;` ile duruma bakın: failover'ı observer zaten başlatmış olabilir. Elle failover yalnızca `Active Target` olarak görünen standby'a yapılabilir.
+
+Eski primary'nin gerçekten kapalı olduğundan emin olun. Açık kalırsa iki ayrı primary oluşur.
 
 ---
 
@@ -27,7 +32,7 @@ DGMGRL> FAILOVER TO <standby_db_name>;
 ---
 
 ## 3. Yeni Konfigürasyonun Kontrolü
-İşlem tamamlandıktan sonra yapının durumunu kontrol edin. Eski Primary veritabanı artık yapılandırmada "O disabled_by_user" veya "Needs to be reinstated" gibi bir uyarı statüsünde görünecektir.
+İşlem tamamlandıktan sonra yapının durumunu kontrol edin. Eski Primary veritabanı artık yapılandırmada `ORA-16661: the standby database needs to be reinstated` uyarısıyla görünecektir.
 
 ```sql
 DGMGRL> SHOW CONFIGURATION;
@@ -46,13 +51,11 @@ Felaket anı atlatıldıktan ve çöken **eski Primary sunucu fiziksel/mantıksa
 Eski sunucudaki arızayı giderdikten sonra, veritabanını sadece `MOUNT` moduna getirin (Kesinlikle OPEN yapmayın).
 
 ```sql
-# Eski primary sunucusunda:
-sqlplus / as sysdba
-SQL> STARTUP MOUNT;
+STARTUP MOUNT;
 ```
 
 ### Adım 4.2: Reinstate Komutunu Çalıştırma
-Yeni Primary veya Standby sunucularından herhangi birinde DGMGRL üzerinden geri kazanım (Reinstate) komutu çalıştırılır.
+Yeni Primary'ye bağlanılır (`dgmgrl sys@<yeni_primary_tns_name>`) ve geri kazanım (Reinstate) komutu çalıştırılır. Geri kazanılacak veritabanının kendisine bağlıyken çalıştırılmaz.
 
 ```sql
 DGMGRL> REINSTATE DATABASE <eski_primary_db_name>;
