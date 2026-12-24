@@ -12,6 +12,8 @@ DB_START_TIMEOUT=300
 
 RU_PATCH_ID=""
 OJVM_PATCH_ID=""
+ONEOFF_PATCH_IDS=""
+ROLLBACK_PATCH_IDS=""
 
 LISTENER_NAMES=""
 DG_PREPARE="yes"
@@ -23,7 +25,7 @@ BROKER_READY_TIMEOUT=120
 START_AFTER_FAILED_PATCH="if_intact"
 UTLRP_WHEN_NOTHING_TO_PATCH="yes"
 
-SCRIPT_VERSION="5.0.0"
+SCRIPT_VERSION="5.1.0"
 BASE_PATH=$PATH
 ORIG_TNS_ADMIN=${TNS_ADMIN:-}
 ANALYZE_ONLY="no"
@@ -37,6 +39,8 @@ STOPPED_HOME=""
 SERVICE_STOPPED="no"
 SERVICE_RESTARTED="no"
 DECIDED=""
+DECIDED_ROLLBACK=""
+declare -a DECIDED_ONEOFFS=()
 OPATCH_ZIP=""
 OPATCH_ZIP_VERSION=""
 DETACH=""
@@ -46,6 +50,7 @@ declare -a UNIQUE_HOMES=()
 declare -a HOMES_TO_PATCH=()
 declare -a PATCHED_HOMES=()
 declare -a FAILED_HOMES=()
+declare -a PARTIAL_HOMES=()
 declare -a RESTARTED_HOMES=()
 declare -a STAGE_DIRS=()
 declare -A DAMAGED_HOMES=()
@@ -75,6 +80,8 @@ Usage: oracle_patch.sh [options]
   --home ORACLE_HOME     patch only this home
   --ru PATCH_ID          use this Release Update instead of the newest one
   --ojvm PATCH_ID|none   use this OJVM patch, or leave OJVM out
+  --oneoff IDS|none      install only these one-off patches (comma separated), or none
+  --rollback IDS         roll back these installed one-off patches (comma separated)
   --help                 show this text
 
 Exit codes: 0 = no errors, 1 = finished with errors, 2 = could not start
@@ -936,26 +943,51 @@ version_in_description() {
     grep -oE '[0-9]+(\.[0-9]+){2,}' <<<"$1" | head -1
 }
 
+prereqs_in_xml() {
+    sed -n 's/.*<\(prereq\|overlay\) oneoff_id="\([0-9]*\)".*/\2/p' | sort -u | paste -sd, -
+}
+
+bugs_in_xml() {
+    sed -n 's/.*<bug .*number="\([0-9]*\)".*/\1/p' | sort -u
+}
+
+installed_xml() {
+    echo "$1/inventory/oneoffs/$2/etc/config/inventory.xml"
+}
+
+all_in() {
+    local extra
+
+    [[ -n "$1" && -n "$2" ]] || return 1
+    extra=$(grep -vxF -f <(echo "$2") <<<"$1")
+    [[ -z "$extra" ]]
+}
+
 patches_in_zip() {
     local zip=$1
     local listing=$2
-    local xml path text description minimum
+    local xml path text description minimum prereqs target date
 
     while IFS= read -r xml; do
         path=${xml%/etc/config/inventory.xml}
         text=$(as_oracle unzip -p "$zip" "$xml" 2>/dev/null | tr -d '\r')
         description=$(sed -n 's/.*<patch_description>\(.*\)<\/patch_description>.*/\1/p' <<<"$text" | head -1)
         minimum=$(sed -n 's/.*<minimum_opatch_version>\(.*\)<\/minimum_opatch_version>.*/\1/p' <<<"$text" | head -1)
-        printf '%s|%s|%s|%s|%s|%s|%s\n' \
+        prereqs=$(prereqs_in_xml <<<"$text")
+        target=$(sed -n 's/.*<target [^>]*version="\([0-9.]*\)".*/\1/p' <<<"$text" | sort -V | tail -1)
+        [[ -n "$target" ]] || target=$(sed -n 's/.*<component [^>]*version="\([0-9.]*\)".*/\1/p' <<<"$text" | sort -V | tail -1)
+        date=$(sed -n 's/.*<date_of_patch day="\([0-9]*\)" month="\([A-Za-z]*\)".* year="\([0-9]*\)".*/\1 \2 \3/p' <<<"$text" | head -1)
+        [[ -n "$date" ]] && date=$(date -d "$date" +%Y%m%d 2>/dev/null)
+        printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' \
             "$(classify_description "$description")" "${path##*/}" "$(version_in_description "$description")" \
-            "$minimum" "$zip" "$path" "$description"
+            "$minimum" "$zip" "$path" "$prereqs" "$target" "${date:-0}" "$description"
     done < <(grep -E '(^|/)[0-9]+/etc/config/inventory\.xml$' <<<"$listing")
 }
 
 scan_setup_dir() {
     local base=$1
     local zip listing found result=""
-    local kind id version minimum file path description
+    local kind id version minimum file path prereqs target date description
 
     [[ -n "${SETUP_SCAN[$base]+set}" ]] && return 0
 
@@ -969,7 +1001,7 @@ scan_setup_dir() {
             log "$(basename "$zip"): no patch inside, ignored."
             continue
         fi
-        while IFS='|' read -r kind id version minimum file path description; do
+        while IFS='|' read -r kind id version minimum file path prereqs target date description; do
             log "$(basename "$zip"): $kind $id - ${description:-no description}"
         done <<<"$found"
         result+="$found"$'\n'
@@ -1018,6 +1050,10 @@ decide_patch() {
             record_error "[$oh] $kind $wanted for version $major was not found in the setup directory."
             return 1
         fi
+        if [[ "$kind" == "RU" && -n "$have_id" ]] && { [[ -n "$ROLLBACK_PATCH_IDS" ]] || grep -q '^ONEOFF|' <<<"$scan"; }; then
+            log "No Release Update for version $major in the setup directory. The home stays on ${have_version:-its Release Update}."
+            return 0
+        fi
         if [[ "$kind" == "RU" ]]; then
             record_error "[$oh] No Release Update for version $major was found in the setup directory. Installed: ${have_version:-none}."
             return 1
@@ -1044,13 +1080,179 @@ decide_patch() {
     return 0
 }
 
+oneoff_is_wanted() {
+    local id=$1
+    local path=$2
+    local wanted
+
+    [[ -z "$ONEOFF_PATCH_IDS" ]] && return 0
+    for wanted in ${ONEOFF_PATCH_IDS//,/ }; do
+        [[ "/$path/" == *"/$wanted/"* ]] && return 0
+    done
+    return 1
+}
+
+decide_oneoffs() {
+    local oh=$1
+    local major=$2
+    local installed=$3
+    local scan=$4
+    local planned_ru=$5
+    local planned_ojvm=$6
+    local kind id version minimum zip path prereqs target date description
+    local old_ru="" old_version="" ru_id ru_version ru_bugs xml bugs missing item found
+    local -a final=() rollback=()
+    local -A best=() best_date=() is_installed=()
+
+    DECIDED_ROLLBACK=""
+    DECIDED_ONEOFFS=()
+
+    while IFS=';' read -r id description; do
+        [[ -n "$id" ]] || continue
+        kind=$(classify_description "$description")
+        is_installed[$id]=$kind
+        [[ "$kind" == "RU" ]] && old_ru=$id && old_version=$(version_in_description "$description")
+        [[ "$kind" == "RU" && -n "$planned_ru" ]] && continue
+        [[ "$kind" == "OJVM" && -n "$planned_ojvm" ]] && continue
+        final+=("$id")
+    done <<<"$installed"
+
+    ru_id=$old_ru
+    ru_version=$old_version
+    if [[ -n "$planned_ru" ]]; then
+        IFS='|' read -r kind ru_id ru_version minimum zip path prereqs target date description <<<"$planned_ru"
+        final+=("$ru_id")
+        ru_bugs=$(as_oracle unzip -p "$zip" "$path/etc/config/inventory.xml" 2>/dev/null | bugs_in_xml)
+    else
+        ru_bugs=$(bugs_in_xml 2>/dev/null <"$(installed_xml "$oh" "$ru_id")")
+    fi
+    if [[ -n "$planned_ojvm" ]]; then
+        IFS='|' read -r kind id item <<<"$planned_ojvm"
+        final+=("$id")
+    fi
+
+    if [[ "$ONEOFF_PATCH_IDS" == "none" ]]; then
+        log "One-off patches are left out as requested."
+    else
+        while IFS='|' read -r kind id version minimum zip path prereqs target date description; do
+            [[ "$kind" == "ONEOFF" ]] || continue
+            oneoff_is_wanted "$id" "$path" || continue
+
+            missing=""
+            for item in ${prereqs//,/ }; do
+                in_list "$item" ${final[@]+"${final[@]}"} || missing+="$item "
+            done
+            if [[ -n "$missing" || ( -n "$target" && "${target%%.*}" != "$major" ) ]]; then
+                if [[ -z "$ONEOFF_PATCH_IDS" && "${target%%.*}" == "$major" && -n "$ru_version" ]] && version_newer "$(cut -d. -f1,2 <<<"$target")" "$(cut -d. -f1,2 <<<"$ru_version")"; then
+                    record_warning "[$oh] One-off $id is NOT installed: it needs Release Update $(cut -d. -f1,2 <<<"$target"), this home is on ${ru_version}$([[ -n "$planned_ru" ]] && echo " after this run")."
+                else
+                    log "One-off $id is made for ${target:-another version}${missing:+ and needs patch ${missing% }}. Ignored."
+                fi
+                continue
+            fi
+            if [[ -z "${best[$id]:-}" || "$date" -gt "${best_date[$id]}" ]]; then
+                best[$id]="$kind|$id|$version|$minimum|$zip|$path|$prereqs|$target|$date|$description"
+                best_date[$id]=$date
+            fi
+        done <<<"$scan"
+    fi
+
+    if [[ -n "$ONEOFF_PATCH_IDS" && "$ONEOFF_PATCH_IDS" != "none" ]]; then
+        for item in ${ONEOFF_PATCH_IDS//,/ }; do
+            found="no"
+            for id in "${!best[@]}"; do
+                IFS='|' read -r kind id version minimum zip path prereqs <<<"${best[$id]}"
+                [[ "/$path/" == *"/$item/"* ]] && found="yes"
+            done
+            if [[ "$found" == "no" ]]; then
+                record_error "[$oh] The setup directory has no one-off $item for this home."
+                return 1
+            fi
+        done
+    fi
+
+    for id in ${ROLLBACK_PATCH_IDS//,/ }; do
+        if [[ "${is_installed[$id]:-}" == "ONEOFF" ]]; then
+            log "One-off $id: is rolled back as requested."
+            rollback+=("$id")
+            [[ -n "$planned_ru" ]] || unset "best[$id]"
+        elif [[ -n "${is_installed[$id]:-}" ]]; then
+            record_error "[$oh] Patch $id is not a one-off patch (${is_installed[$id]}). This script does not roll it back."
+            return 1
+        else
+            log "One-off $id is not installed. Nothing to roll back."
+            unset "best[$id]"
+        fi
+    done
+
+    if [[ -n "$planned_ru" ]]; then
+        for id in "${!is_installed[@]}"; do
+            [[ "${is_installed[$id]}" == "ONEOFF" ]] || continue
+            in_list "$id" ${rollback[@]+"${rollback[@]}"} && continue
+            xml=$(installed_xml "$oh" "$id")
+            if [[ ! -r "$xml" ]]; then
+                record_error "[$oh] $xml cannot be read. Nothing is decided for one-off $id."
+                return 1
+            fi
+            bugs=$(bugs_in_xml <"$xml")
+            prereqs=$(prereqs_in_xml <"$xml")
+            if all_in "$bugs" "$ru_bugs"; then
+                log "One-off $id: Release Update $ru_version contains this fix. The one-off is rolled back."
+                rollback+=("$id")
+            elif [[ ",$prereqs," == *",$old_ru,"* ]]; then
+                if [[ -n "${best[$id]:-}" ]]; then
+                    log "One-off $id: is replaced by its version for $ru_version."
+                    rollback+=("$id")
+                else
+                    record_error "[$oh] One-off $id is installed, but Release Update $ru_version does not contain this fix. Put its version for $ru_version into the setup directory, or give the fix up with: --rollback $id"
+                    return 1
+                fi
+            else
+                log "One-off $id: does not depend on the Release Update. It stays installed."
+            fi
+        done
+    fi
+
+    for id in $(printf '%s\n' "${!best[@]}" | sort -n); do
+        IFS='|' read -r kind id version minimum zip path prereqs target date description <<<"${best[$id]}"
+        if [[ -n "${is_installed[$id]:-}" ]] && ! in_list "$id" ${rollback[@]+"${rollback[@]}"}; then
+            log "One-off $id: already installed."
+            continue
+        fi
+        bugs=$(as_oracle unzip -p "$zip" "$path/etc/config/inventory.xml" 2>/dev/null | tr -d '\r' | bugs_in_xml)
+        if all_in "$bugs" "$ru_bugs"; then
+            log "One-off $id: Release Update $ru_version already contains this fix. Not needed."
+            continue
+        fi
+        log "One-off $id: needed."
+        DECIDED_ONEOFFS+=("${best[$id]}")
+    done
+
+    DECIDED_ROLLBACK=$(IFS=,; echo "${rollback[*]-}")
+    return 0
+}
+
+enough_space_for() {
+    local base=$1
+    local id=$2
+    local zip=$3
+    local path=$4
+    local needed available
+
+    needed=$(as_oracle unzip -Zt "$zip" "$path/*" 2>/dev/null | sed -n 's/.* files\{0,1\}, \([0-9]\{1,\}\) bytes uncompressed.*/\1/p')
+    available=$(df -Pk "$base" | awk 'NR == 2 {print $4}')
+    if [[ -n "$needed" && -n "$available" ]] && (( needed / 1024 * 11 / 10 > available )); then
+        record_error "Not enough space in $base to extract patch $id: $((needed / 1048576)) MB needed, $((available / 1024)) MB free."
+        return 1
+    fi
+}
+
 stage_patch() {
     local base=$1
     local id=$2
     local zip=$3
     local path=$4
     local stage="$base/$STAGE_NAME"
-    local needed available
 
     in_list "$stage" ${STAGE_DIRS[@]+"${STAGE_DIRS[@]}"} || STAGE_DIRS+=("$stage")
 
@@ -1059,12 +1261,7 @@ stage_patch() {
         return 0
     fi
 
-    needed=$(as_oracle unzip -Zt "$zip" "$path/*" 2>/dev/null | sed -n 's/.* files\{0,1\}, \([0-9]\{1,\}\) bytes uncompressed.*/\1/p')
-    available=$(df -Pk "$base" | awk 'NR == 2 {print $4}')
-    if [[ -n "$needed" && -n "$available" ]] && (( needed / 1024 * 11 / 10 > available )); then
-        record_error "Not enough space in $base to extract patch $id: $((needed / 1048576)) MB needed, $((available / 1024)) MB free."
-        return 1
-    fi
+    enough_space_for "$base" "$id" "$zip" "$path" || return 1
 
     log "Extracting patch $id from $(basename "$zip")..."
     as_oracle rm -rf "$stage/$id"
@@ -1076,19 +1273,68 @@ stage_patch() {
     as_oracle touch "$stage/$id/.complete"
 }
 
+stage_oneoffs() {
+    local base=$1
+    local dir=$2
+    local work="$dir.tmp"
+    local stage="$base/$STAGE_NAME"
+    local line kind id version minimum zip path rest
+
+    in_list "$stage" ${STAGE_DIRS[@]+"${STAGE_DIRS[@]}"} || STAGE_DIRS+=("$stage")
+
+    as_oracle rm -rf "$dir" "$work"
+    as_oracle mkdir -p "$dir" "$work" || return 1
+    for line in "${DECIDED_ONEOFFS[@]}"; do
+        IFS='|' read -r kind id version minimum zip path rest <<<"$line"
+        enough_space_for "$base" "$id" "$zip" "$path" || return 1
+        log "Extracting one-off $id from $(basename "$zip")..."
+        if ! as_oracle unzip -o -q "$zip" "$path/*" -d "$work" || ! as_oracle mv "$work/$path" "$dir/$id"; then
+            record_error "Extracting one-off $id from $zip failed."
+            return 1
+        fi
+    done
+    as_oracle rm -rf "$work"
+}
+
+conflicts_in_output() {
+    local text id
+
+    text=$(cat)
+    {
+        grep -oE 'overlay patches \[[0-9, ]+\]' <<<"$text"
+        grep -oE 'Conflict with [0-9]+' <<<"$text"
+        awk '/merged patch of the patches/ {found = 1; next} found && NF {print; exit}' <<<"$text"
+    } | grep -oE '[0-9]{5,}' | sort -u | while read -r id; do
+        in_list "$id" "$@" || echo "$id"
+    done
+}
+
 opatch_prereq() {
     local oh=$1
     local check=$2
     local dir=$3
-    local output
+    local flag=${4:--ph}
+    local rolled_back=${5:-}
+    local output conflicts id label="${dir##*/}"
 
-    output=$(cd "$dir" && as_oracle "$oh/OPatch/opatch" prereq "$check" -ph "$dir" 2>&1)
-    if grep -qi "Prereq \"$check\" passed" <<<"$output"; then
-        log "opatch prereq $check for ${dir##*/}: passed."
+    [[ "$flag" == "-phBaseDir" ]] && label="the one-off patches"
+    output=$(cd "$dir" && as_oracle "$oh/OPatch/opatch" prereq "$check" "$flag" "$dir" 2>&1)
+    if grep -qiE "Prereq \"$check\" (for patch [0-9]+ )?passed" <<<"$output" && ! grep -qiE "Prereq \"$check\" (for patch [0-9]+ )?(failed|not executed)" <<<"$output"; then
+        log "opatch prereq $check for $label: passed."
         return 0
     fi
-    echo "$output"
-    record_error "[$oh] opatch prereq $check failed for patch ${dir##*/}. This home is NOT patched."
+    if [[ "$check" == CheckConflictAgainst* && -n "$rolled_back" ]]; then
+        conflicts=$(conflicts_in_output "${dir##*/}" $(find "$dir" -mindepth 1 -maxdepth 1 -type d -printf '%f ') <<<"$output")
+        for id in $conflicts; do
+            in_list "$id" ${rolled_back//,/ } || rolled_back=""
+        done
+        if [[ -n "$conflicts" && -n "$rolled_back" ]]; then
+            log "opatch prereq $check for $label: conflicts only with patches that are rolled back first ($(xargs <<<"$conflicts"))."
+            return 0
+        fi
+    fi
+    grep -vF "$oh/" <<<"$output" | cut -c1-400
+    record_error "[$oh] opatch prereq $check failed for $label. This home is NOT patched."
     return 1
 }
 
@@ -1126,10 +1372,40 @@ check_unmanaged_databases() {
     return $result
 }
 
+enough_space_in_home() {
+    local oh=$1
+    local dir=$2
+    local needed available
+
+    needed=$(du -sk "$dir" 2>/dev/null | cut -f1)
+    available=$(df -Pk "$oh" | awk 'NR == 2 {print $4}')
+    if [[ -n "$needed" && -n "$available" ]] && (( needed * 3 + 1048576 > available )); then
+        record_error "[$oh] Not enough space in the home for the one-off patches: $((needed * 3 / 1024 + 1024)) MB needed, $((available / 1024)) MB free. This home is NOT patched."
+        return 1
+    fi
+}
+
+remind_standbys() {
+    local oh=$1
+    local sid standbys text
+
+    for sid in $(sids_for_home "$oh"); do
+        [[ "$(get_db_role "$sid" "$oh")" == "PRIMARY" ]] || continue
+        standbys=$(sql_value "$sid" "$oh" "select c.db_unique_name from v\$dataguard_config c, v\$database d where upper(c.db_unique_name)<>upper(d.db_unique_name)") || continue
+        [[ -n "$standbys" ]] || continue
+        text="[$sid] This primary has standby databases: $standbys. Patch their servers first: datapatch changes the database here and the standbys receive the change."
+        if [[ "$ANALYZE_ONLY" == "yes" ]]; then
+            record_warning "$text"
+        else
+            log "REMINDER: $text"
+        fi
+    done
+}
+
 analyze_home() {
     local oh=$1
     local base installed scan major line
-    local kind id version minimum zip path description
+    local kind id ids version minimum zip path rest description planned_ru planned_ojvm
     local opatch_version dir plan="" opatch_too_old="no" result=0
     local -a needed=()
 
@@ -1163,18 +1439,15 @@ analyze_home() {
     scan_setup_dir "$base"
     scan=${SETUP_SCAN[$base]}
 
-    while IFS='|' read -r kind id version minimum zip path description; do
-        [[ "$kind" == "ONEOFF" ]] || continue
-        grep -q "^$id;" <<<"$installed" && continue
-        record_warning "[$oh] One-off patch $id in $base is not installed. This version of the script does not apply one-off patches."
-    done <<<"$scan"
-
     decide_patch "$oh" RU "$major" "$RU_PATCH_ID" "$installed" "$scan" || return 1
-    [[ -n "$DECIDED" ]] && needed+=("$DECIDED")
+    planned_ru=$DECIDED
     decide_patch "$oh" OJVM "$major" "$OJVM_PATCH_ID" "$installed" "$scan" || return 1
-    [[ -n "$DECIDED" ]] && needed+=("$DECIDED")
+    planned_ojvm=$DECIDED
+    decide_oneoffs "$oh" "$major" "$installed" "$scan" "$planned_ru" "$planned_ojvm" || return 1
+    [[ -n "$planned_ru" ]] && needed+=("$planned_ru")
+    [[ -n "$planned_ojvm" ]] && needed+=("$planned_ojvm")
 
-    if [[ ${#needed[@]} -eq 0 ]]; then
+    if [[ ${#needed[@]} -eq 0 && ${#DECIDED_ONEOFFS[@]} -eq 0 && -z "$DECIDED_ROLLBACK" ]]; then
         log "==> Binary patching is NOT needed for this home."
         return 0
     fi
@@ -1182,19 +1455,27 @@ analyze_home() {
     check_build_tools "$oh" || return 1
     check_unmanaged_databases "$oh" || return 1
 
-    for line in "${needed[@]}"; do
-        IFS='|' read -r kind id version minimum zip path description <<<"$line"
+    [[ -n "$DECIDED_ROLLBACK" ]] && plan+="ROLLBACK|$DECIDED_ROLLBACK|$oh"$'\n'
+    for line in ${needed[@]+"${needed[@]}"}; do
+        IFS='|' read -r kind id version minimum zip path rest <<<"$line"
         stage_patch "$base" "$id" "$zip" "$path" || return 1
         plan+="$kind|$id|$base/$STAGE_NAME/$id/$path"$'\n'
     done
+    if [[ ${#DECIDED_ONEOFFS[@]} -gt 0 ]]; then
+        dir="$base/$STAGE_NAME/oneoffs$(tr '/' '_' <<<"$oh")"
+        stage_oneoffs "$base" "$dir" || return 1
+        ids=$(printf '%s\n' "${DECIDED_ONEOFFS[@]}" | cut -d'|' -f2 | paste -sd, -)
+        plan+="ONEOFF|$ids|$dir"$'\n'
+        needed+=("${DECIDED_ONEOFFS[@]}")
+    fi
 
     find_opatch_zip "$base"
     if [[ "$ANALYZE_ONLY" == "no" ]]; then
         update_opatch "$oh" || return 1
     fi
     opatch_version=$(opatch_version_of "$oh/OPatch")
-    for line in "${needed[@]}"; do
-        IFS='|' read -r kind id version minimum zip path description <<<"$line"
+    for line in ${needed[@]+"${needed[@]}"}; do
+        IFS='|' read -r kind id version minimum zip path rest <<<"$line"
         [[ -n "$minimum" ]] || continue
         if [[ -z "$opatch_version" ]] || version_newer "$minimum" "$opatch_version"; then
             if [[ "$ANALYZE_ONLY" == "yes" && -n "$OPATCH_ZIP_VERSION" ]] && ! version_newer "$minimum" "$OPATCH_ZIP_VERSION"; then
@@ -1211,9 +1492,25 @@ analyze_home() {
         record_warning "[$oh] The conflict check needs the newer OPatch. It is done at the start of the real run, before anything is stopped."
     else
         while IFS='|' read -r kind id dir; do
-            [[ -n "$id" ]] || continue
-            opatch_prereq "$oh" CheckConflictAgainstOHWithDetail "$dir" || result=1
-            opatch_prereq "$oh" CheckSystemSpace "$dir" || result=1
+            case "$kind" in
+                RU|OJVM)
+                    opatch_prereq "$oh" CheckConflictAgainstOHWithDetail "$dir" -ph "$DECIDED_ROLLBACK" || result=1
+                    opatch_prereq "$oh" CheckSystemSpace "$dir" || result=1
+                    ;;
+                ONEOFF)
+                    opatch_prereq "$oh" CheckPatchApplicableOnCurrentPlatform "$dir" -phBaseDir || result=1
+                    if [[ "$id" == *,* ]]; then
+                        opatch_prereq "$oh" CheckConflictAmongPatchesWithDetail "$dir" -phBaseDir || result=1
+                    fi
+                    enough_space_in_home "$oh" "$dir" || result=1
+                    if [[ -n "$planned_ru" ]]; then
+                        log "The one-off patches are made for the new Release Update. opatch checks them against the home after the Release Update is installed."
+                    else
+                        opatch_prereq "$oh" CheckApplicable "$dir" -phBaseDir || result=1
+                        opatch_prereq "$oh" CheckConflictAgainstOHWithDetail "$dir" -phBaseDir "$DECIDED_ROLLBACK" || result=1
+                    fi
+                    ;;
+            esac
         done <<<"$plan"
         [[ $result -eq 0 ]] || return 1
     fi
@@ -1221,6 +1518,7 @@ analyze_home() {
     PLAN[$oh]=$plan
     HOMES_TO_PATCH+=("$oh")
     log "==> Binary patching IS needed for this home."
+    remind_standbys "$oh"
 }
 
 home_is_intact() {
@@ -1241,34 +1539,65 @@ home_is_intact() {
     return 0
 }
 
+patches_are_in_place() {
+    local oh=$1
+    local kind=$2
+    local ids=$3
+    local now id
+
+    now=$(installed_patches "$oh") || return 1
+    for id in ${ids//,/ }; do
+        if [[ "$kind" == "ROLLBACK" ]]; then
+            grep -q "^$id;" <<<"$now" && return 1
+        else
+            grep -q "^$id;" <<<"$now" || return 1
+        fi
+    done
+    return 0
+}
+
 apply_patch() {
     local oh=$1
     local kind=$2
     local id=$3
     local dir=$4
     local before output_file rc
+    local -a command=(apply -silent -local)
+
+    case "$kind" in
+        ROLLBACK) command=(nrollback -silent -local -id "$id") ;;
+        ONEOFF)   command=(napply "$dir" -silent -local) ;;
+    esac
 
     if ! before=$(installed_patches "$oh"); then
-        record_error "[$oh] 'opatch lspatches' failed before applying $kind $id."
+        record_error "[$oh] 'opatch lspatches' failed before: $kind $id."
         return 1
     fi
 
     output_file=$(mktemp)
-    log "--> Applying $kind $id from $dir (Ctrl+C is ignored until opatch ends)"
+    if [[ "$kind" == "ROLLBACK" ]]; then
+        log "--> Rolling back one-off $id (Ctrl+C is ignored until opatch ends)"
+    else
+        log "--> Applying $kind $id from $dir (Ctrl+C is ignored until opatch ends)"
+    fi
     trap '' INT TERM
-    ( DETACH="setsid"; cd "$dir" && as_oracle "$oh/OPatch/opatch" apply -silent -local 2>&1 ) | tee "$output_file"
+    ( DETACH="setsid"; cd "$dir" && as_oracle "$oh/OPatch/opatch" "${command[@]}" 2>&1 ) | tee "$output_file"
     rc=${PIPESTATUS[0]}
     trap 'exit 130' INT TERM
 
-    if [[ $rc -eq 0 ]] && installed_patches "$oh" | grep "^$id;" >/dev/null; then
-        log "$kind $id is installed."
+    if [[ $rc -eq 0 ]] && patches_are_in_place "$oh" "$kind" "$id"; then
+        if [[ "$kind" == "ROLLBACK" ]]; then
+            log "One-off $id is rolled back."
+        else
+            log "$kind $id is installed."
+        fi
         rm -f "$output_file"
         return 0
     fi
 
-    record_error "[$oh] opatch apply FAILED for $kind $id (exit code $rc)."
+    record_error "[$oh] opatch ${command[0]} FAILED for $kind $id (exit code $rc)."
     if home_is_intact "$oh" "$before" "$output_file" "$rc"; then
-        log "The home is unchanged: same patch list as before this patch."
+        log "This step changed nothing: same patch list as before it."
     else
         DAMAGED_HOMES[$oh]="yes"
         record_error "[$oh] The home is NOT in a known good state after the failed opatch."
@@ -1279,12 +1608,19 @@ apply_patch() {
 
 apply_home() {
     local oh=$1
-    local kind id dir
+    local kind id dir done_steps=""
 
     setup_env "" "$oh"
     while IFS='|' read -r kind id dir <&3; do
         [[ -n "$id" ]] || continue
-        apply_patch "$oh" "$kind" "$id" "$dir" || return 1
+        if ! apply_patch "$oh" "$kind" "$id" "$dir"; then
+            if [[ -n "$done_steps" && -z "${DAMAGED_HOMES[$oh]:-}" ]]; then
+                record_error "[$oh] Only a part of the plan is done:$done_steps. Fix the problem and run the script again."
+                PARTIAL_HOMES+=("$oh")
+            fi
+            return 1
+        fi
+        done_steps+=" $kind $id"
     done 3<<<"${PLAN[$oh]}"
 }
 
@@ -1412,35 +1748,33 @@ EOF
     fi
 }
 
-installed_ru_id() {
-    local id description
+sql_patches_of_home() {
+    local id description kind
+
     while IFS=';' read -r id description; do
-        if [[ "$(classify_description "$description")" == "RU" ]]; then
-            echo "$id"
-            return 0
-        fi
+        [[ -n "$id" && -d "$1/sqlpatch/$id" ]] || continue
+        kind=$(classify_description "$description")
+        [[ "$kind" == "GRID" ]] || echo "$kind|$id"
     done < <(installed_patches "$1")
 }
 
 check_sql_patches() {
     local sid=$1
     local oh=$2
-    local ru missing closed restricted
+    local kind id missing closed restricted
 
-    ru=$(installed_ru_id "$oh")
-    if [[ -n "$ru" ]]; then
-        if ! missing=$(sql_value "$sid" "$oh" "select c.name from v\$containers c where c.open_mode='READ WRITE' and not exists (select 1 from (select con_id, patch_id, action, status, row_number() over (partition by con_id, patch_id order by action_time desc) rn from cdb_registry_sqlpatch) r where r.rn=1 and r.con_id=c.con_id and r.patch_id=$ru and r.action='APPLY' and r.status='SUCCESS') order by c.con_id"); then
+    while IFS='|' read -r kind id <&4; do
+        [[ -n "$id" ]] || continue
+        if ! missing=$(sql_value "$sid" "$oh" "select c.name from v\$containers c where c.open_mode='READ WRITE' and not exists (select 1 from (select con_id, patch_id, action, status, row_number() over (partition by con_id, patch_id order by action_time desc) rn from cdb_registry_sqlpatch) r where r.rn=1 and r.con_id=c.con_id and r.patch_id=$id and r.action='APPLY' and r.status='SUCCESS') order by c.con_id"); then
             record_error "[$sid] The SQL patch registry cannot be read: $missing"
-        elif [[ -n "$missing" ]]; then
-            if [[ "$ANALYZE_ONLY" == "yes" ]]; then
-                log "[$sid] RU $ru is in the home but its SQL part is missing in: $missing. The real run executes datapatch."
-            else
-                record_error "[$sid] RU $ru is not registered as SUCCESS in: $missing"
-            fi
+        elif [[ -z "$missing" ]]; then
+            log "[$sid] $kind $id is registered as SUCCESS in every open container."
+        elif [[ "$ANALYZE_ONLY" == "yes" ]]; then
+            log "[$sid] $kind $id is in the home but its SQL part is missing in: $missing. The real run executes datapatch."
         else
-            log "[$sid] RU $ru is registered as SUCCESS in every open container."
+            record_error "[$sid] $kind $id is not registered as SUCCESS in: $missing"
         fi
-    fi
+    done 4< <(sql_patches_of_home "$oh")
 
     closed=$(sql_value "$sid" "$oh" "select name from v\$pdbs where name<>'PDB\$SEED' and open_mode<>'READ WRITE' order by con_id")
     if [[ -n "$closed" ]]; then
@@ -1614,6 +1948,8 @@ parse_arguments() {
             --home) ONLY_HOME=${2%/} ;;
             --ru) RU_PATCH_ID=$2 ;;
             --ojvm) OJVM_PATCH_ID=$2 ;;
+            --oneoff) ONEOFF_PATCH_IDS=$2 ;;
+            --rollback) ROLLBACK_PATCH_IDS=$2 ;;
             *) fail_start "Unknown option: $1 (see --help)" ;;
         esac
         shift 2
@@ -1633,6 +1969,8 @@ check_settings() {
     done
     [[ "$RU_PATCH_ID" =~ ^[0-9]*$ ]] || fail_start "RU_PATCH_ID must be a patch number."
     [[ "$OJVM_PATCH_ID" =~ ^([0-9]*|none)$ ]] || fail_start "OJVM_PATCH_ID must be a patch number or 'none'."
+    [[ "$ONEOFF_PATCH_IDS" =~ ^(|none|[0-9]+(,[0-9]+)*)$ ]] || fail_start "ONEOFF_PATCH_IDS must be 'none' or patch numbers separated by commas."
+    [[ "$ROLLBACK_PATCH_IDS" =~ ^(|[0-9]+(,[0-9]+)*)$ ]] || fail_start "ROLLBACK_PATCH_IDS must be patch numbers separated by commas."
     [[ "$START_AFTER_FAILED_PATCH" =~ ^(if_intact|always)$ ]] || fail_start "START_AFTER_FAILED_PATCH must be if_intact or always."
     [[ "$STANDBY_OPEN_MODE" =~ ^(previous|read_only|mount)$ ]] || fail_start "STANDBY_OPEN_MODE must be previous, read_only or mount."
 
@@ -1730,12 +2068,12 @@ main() {
 
     for oh in "${UNIQUE_HOMES[@]}"; do
         title "STEP 3: SQL changes for the databases of $oh"
-        if in_list "$oh" ${FAILED_HOMES[@]+"${FAILED_HOMES[@]}"}; then
+        if in_list "$oh" ${FAILED_HOMES[@]+"${FAILED_HOMES[@]}"} && ! in_list "$oh" ${PARTIAL_HOMES[@]+"${PARTIAL_HOMES[@]}"}; then
             log "Skipped, because opatch failed for this home. Fix the problem and run the script again."
             continue
         fi
         mode="check"
-        in_list "$oh" ${PATCHED_HOMES[@]+"${PATCHED_HOMES[@]}"} && mode="force"
+        in_list "$oh" ${PATCHED_HOMES[@]+"${PATCHED_HOMES[@]}"} ${PARTIAL_HOMES[@]+"${PARTIAL_HOMES[@]}"} && mode="force"
         for sid in $(sids_for_home "$oh"); do
             post_patch_db "$sid" "$oh" "$mode"
         done

@@ -1,6 +1,6 @@
 # Oracle yama scripti (`oracle_patch.sh`)
 
-Bu script, bir Oracle sunucusuna **Release Update (RU)** ve **OJVM** yamalarını baştan sona kurar. Elle yapıldığında on beş yirmi adım tutan işi tek komuta indirir:
+Bu script, bir Oracle sunucusuna **Release Update (RU)**, **OJVM** ve **one-off** yamalarını baştan sona kurar. Elle yapıldığında on beş yirmi adım tutan işi tek komuta indirir:
 
 1. Neyin kurulu olduğuna ve neyin eksik olduğuna bakar
 2. Her şeyi veritabanı **çalışırken** kontrol eder ve hazırlar
@@ -14,7 +14,7 @@ Yapılacak bir şey yoksa hiçbir şeyi durdurmaz. Bu yüzden art arda çalışt
 /root/oracle_patch.sh             # yamala
 ```
 
-> Oracle Linux 9 üzerinde, 19.31'den 19.33'e geçiş yapılarak bir Data Guard (broker) çiftinde denendi.
+> Oracle Linux 9 üzerinde, bir Data Guard (broker) çiftinde denendi: 19.31'den 19.33'e geçiş ve 19.33 üzerine Aralık 2026 MRP'si.
 
 ---
 
@@ -26,6 +26,8 @@ Yapılacak bir şey yoksa hiçbir şeyi durdurmaz. Bu yüzden art arda çalışt
 | **RU** (Release Update) | Oracle'ın üç ayda bir çıkardığı ana yama paketi. `19.31` gibi numaralar bunu gösterir |
 | **OJVM** | Veritabanının içindeki Java için ayrı bir yama. RU ile aynı dönemlerde çıkar |
 | **Combo** | RU ile OJVM'in tek zip'te gelen hâli |
+| **One-off** | Tek bir hatayı düzelten küçük yama. Belirli bir RU'nun **üstüne** kurulur |
+| **MRP** | Oracle'ın her ay çıkardığı, içinde birkaç one-off olan paket (Monthly Recommended Patch) |
 | **OPatch** | Yamaları kuran Oracle aracı. Kendi yaması vardır: `p6880880` |
 | **datapatch** | Yazılım yamalandıktan sonra, değişikliklerin veritabanı içindeki kısmını yapan araç |
 | **oratab** | `/etc/oratab`. Sunucudaki veritabanlarının ve home'larının listesi |
@@ -45,6 +47,7 @@ My Oracle Support'tan şunları indirin:
 |---|---|
 | `p<numara>_190000_Linux-x86-64.zip` | RU + OJVM combo paketi (ya da ikisi ayrı ayrı) |
 | `p6880880_190000_Linux-x86-64.zip` | OPatch'in güncel sürümü |
+| `p<numara>_<RU sürümü>DBRU_Linux-x86-64.zip` | İsteğe bağlı: one-off yamalar ya da MRP |
 
 Dosyaları **setup klasörüne** koyun. Bu klasör, home'un bulunduğu diskin altındaki `setup` klasörüdür. Örneğin home `/u01/app/oracle/...` ise klasör `/u01/setup` olur.
 
@@ -53,7 +56,7 @@ mkdir -p /u01/setup
 chown oracle:oinstall /u01/setup /u01/setup/*.zip
 ```
 
-Zip'leri açmanız gerekmez. Script içlerine bakar, gerekeni kendisi seçer ve açar. Klasörde eski yamalar da durabilir: her zaman en yenisi seçilir, kurulu olandan eskisine asla dönülmez.
+Zip'leri açmanız gerekmez. Script içlerine bakar, gerekeni kendisi seçer ve açar. Klasörde eski yamalar da durabilir: RU ve OJVM için her zaman en yenisi seçilir, kurulu olandan eskisine asla dönülmez.
 
 ### 2. oratab'ı kontrol edin
 
@@ -168,7 +171,7 @@ flowchart TD
     A["1. Analiz<br/>(veritabanı açık)"] --> B{Yama gerekli mi?}
     B -- Hayır --> F
     B -- Evet --> C["2a. Listener ve veritabanını durdur"]
-    C --> D["2b. opatch: RU, sonra OJVM"]
+    C --> D["2b. opatch: RU, OJVM, one-off'lar"]
     D --> E["2c. Yeniden aç<br/>PDB'leri eski hâline getir"]
     E --> F["3. datapatch + utlrp<br/>(yalnızca primary)"]
     F --> G["Doğrula ve özetle"]
@@ -176,7 +179,7 @@ flowchart TD
 
 **1. Analiz.** Sorun çıkarabilecek her şey burada, veritabanı daha çalışırken kontrol edilir:
 
-- Kurulu yamalar ve setup klasöründeki en yeni RU ile OJVM
+- Kurulu yamalar, setup klasöründeki en yeni RU ile OJVM ve home'a uyan one-off'lar
 - `make`, `perl` gibi gerekli programlar
 - Diskte yeterli yer
 - OPatch sürümü (eskiyse güncellenir, eski hâli `OPatch_bak_<tarih>` adıyla saklanır)
@@ -187,6 +190,72 @@ Biri bile olumsuzsa o home'a **dokunulmaz** ve veritabanı durdurulmaz.
 **2. Yama kurulumu.** Script durdurmadan önce veritabanının durumunu, hangi PDB'lerin açık olduğunu ve hangi listener'ların çalıştığını not eder. Yamadan sonra hepsini aynı hâle getirir.
 
 **3. Veritabanı içindeki değişiklikler.** `datapatch` çalışır, ardından bozulan nesneler `utlrp` ile her açık PDB'de yeniden derlenir. Son olarak yamanın her PDB'de gerçekten `SUCCESS` olarak kaydedildiği kontrol edilir. Bozuk nesne sayısı yama öncesiyle karşılaştırılır.
+
+---
+
+## One-off yamalar ve MRP
+
+One-off, tek bir hatayı düzelten küçük bir yamadır ve **tek bir RU için** hazırlanır. 19.33 için çıkan bir one-off 19.31'e kurulamaz. MRP ise birkaç one-off'un tek zip'teki hâlidir.
+
+Kullanmak için zip'i setup klasörüne koymanız yeterlidir. Script her birine bakıp kararı kendisi verir ve nedenini yazar:
+
+| Durum | Script ne yapar |
+|---|---|
+| Home'un RU'suna uyuyor ve kurulu değil | Kurar |
+| Zaten kurulu | Atlar |
+| RU bu düzeltmeyi zaten içeriyor | Atlar |
+| Daha eski bir RU için hazırlanmış | Atlar |
+| Daha yeni bir RU istiyor | Kurmaz, uyarır |
+
+Örnek (19.33 home, klasörde Aralık 2026 MRP'si):
+
+```text
+One-off 33566299: needed.
+One-off 40087469: needed.
+One-off 40096495: needed.
+One-off 40127726: needed.
+One-off 40180925: needed.
+opatch prereq CheckConflictAgainstOHWithDetail for the one-off patches: passed.
+==> Binary patching IS needed for this home.
+```
+
+Hepsi tek kesintide, tek seferde kurulur. Denediğimiz küçük sanal makinede bu MRP için veritabanı 3-4 dakika kapalı kaldı.
+
+> Çakışma kontrolleri one-off'larda birkaç dakika sürebilir. Bu sırada veritabanı açıktır.
+
+### Hangilerinin kurulacağını seçmek
+
+```bash
+/root/oracle_patch.sh --oneoff 40087469,33566299   # yalnızca bunlar
+/root/oracle_patch.sh --oneoff 40384939            # yalnızca bu MRP'nin içindekiler
+/root/oracle_patch.sh --oneoff none                # hiçbiri
+```
+
+### Kurulu bir one-off'u geri almak
+
+```bash
+/root/oracle_patch.sh --rollback 33566299
+```
+
+Geri aldığınız yamanın zip'ini setup klasöründen de kaldırın. Yoksa script bir sonraki çalıştırmada onu eksik görüp yeniden kurar.
+
+**MRP'nin README'sine bakın.** Bazı MRP'ler, eski bir one-off'un önce geri alınmasını ister. Örneğin Aralık 2026 MRP'si `40130806` için bunu yazar. O numarayı `--rollback` ile verin; geri alma ve kurulum aynı kesintide yapılır.
+
+### One-off kurulu bir home'a yeni RU kurmak
+
+Yeni RU gelince eski RU için hazırlanmış one-off'ların kaldırılması gerekir. Script bunu kendisi yapar ama **hiçbir düzeltmeyi sessizce kaybettirmez**:
+
+| Kurulu one-off | Script ne yapar |
+|---|---|
+| Düzeltmesi yeni RU'nun içinde | Geri alır, yerine bir şey kurmaz |
+| Yeni RU için olan sürümü setup klasöründe | Eskisini geri alır, RU'dan sonra yenisini kurar |
+| İkisi de değil | **Hiçbir şeyi durdurmadan** hata verir |
+
+Son durumda iki yolunuz var: Oracle Support'tan one-off'un yeni RU için olan sürümünü indirmek ya da o düzeltmeden bilerek vazgeçmek:
+
+```bash
+/root/oracle_patch.sh --rollback <numara>
+```
 
 ---
 
@@ -218,7 +287,12 @@ Servisinizin adı farklıysa `--service` ile verin:
 Sıra önemlidir: **önce standby, sonra primary**.
 
 1. **Standby** sunucusunda scripti çalıştırın. `datapatch` bilerek atlanır, çünkü standby'a SQL değişikliği yapılamaz.
-2. **Primary** sunucusunda çalıştırın. `datapatch` burada çalışır, yaptığı değişiklikler redo ile standby'a da ulaşır.
+2. **Primary** sunucusunda çalıştırın. `datapatch` burada çalışır, yaptığı değişiklikler redo ile standby'a da ulaşır. Script standby'ların yamalanıp yamalanmadığını göremez, yalnızca hatırlatır:
+
+```text
+[PRIDB] This primary has standby databases: PRIDBSTBY. Patch their servers first: ...
+```
+
 
 Broker kullanıyorsanız `sqlplus` yönteminde script şunları da yapar:
 
@@ -252,7 +326,7 @@ DGMGRL> show database pridbstby
 | Ne oldu | Script ne yapar | Siz ne yapmalısınız |
 |---|---|---|
 | Analizde sorun çıktı | Hiçbir şeyi durdurmaz | Yazan sorunu giderip tekrar çalıştırın |
-| `opatch` başarısız oldu, home sağlam | Veritabanını eski yamayla yeniden açar | Log'daki nedeni giderip tekrar çalıştırın |
+| `opatch` başarısız oldu, home sağlam | Veritabanını yeniden açar. O ana kadar kurulan yamalar kalır ve `datapatch` onlar için çalışır | Log'daki nedeni giderip tekrar çalıştırın |
 | `opatch` başarısız oldu, home bozulmuş olabilir | Veritabanını **açmaz** | Aşağıya bakın |
 | `datapatch` başarısız oldu | Veritabanı açık kalır, hata raporlanır | `$ORACLE_BASE/cfgtoollogs/sqlpatch` altındaki log'a bakın, sonra scripti tekrar çalıştırın |
 
@@ -286,6 +360,9 @@ NOT started: opatch failed and the home may be half patched.
 | `--ru <numara>` | En yeni RU yerine bu numaralı olanı kullanır |
 | `--ojvm <numara>` | En yeni OJVM yerine bu numaralı olanı kullanır |
 | `--ojvm none` | OJVM'i dışarıda bırakır |
+| `--oneoff <numaralar>` | Yalnızca bu one-off'ları kurar (virgülle ayrılır, MRP numarası da olur) |
+| `--oneoff none` | One-off kurmaz |
+| `--rollback <numaralar>` | Kurulu one-off'ları geri alır (virgülle ayrılır) |
 | `--control <yöntem>` | `auto`, `systemd` ya da `sqlplus` |
 | `--service <ad>` | systemd servisinin adı |
 | `--config <dosya>` | Ayarları bir dosyadan okur |
@@ -315,6 +392,8 @@ SETUP_DIR="/yama"
 | `DB_START_TIMEOUT` | `300` | Servisten sonra veritabanının açılması için beklenecek süre (saniye) |
 | `RU_PATCH_ID` | boş | Belirli bir RU'nun numarası. Boşsa en yenisi |
 | `OJVM_PATCH_ID` | boş | Belirli bir OJVM'in numarası ya da `none`. Boşsa en yenisi |
+| `ONEOFF_PATCH_IDS` | boş | Kurulacak one-off'lar ya da `none`. Boşsa home'a uyan hepsi |
+| `ROLLBACK_PATCH_IDS` | boş | Geri alınacak one-off'lar |
 | `LISTENER_NAMES` | boş | Yönetilecek listener'lar. Boşsa çalışanlar bulunur |
 | `DG_PREPARE` | `yes` | Data Guard hazırlığı yapılsın mı |
 | `STANDBY_OPEN_MODE` | `previous` | Standby nasıl açılsın: `previous` (önceki gibi), `read_only`, `mount` |
@@ -328,6 +407,6 @@ SETUP_DIR="/yama"
 
 ## Scriptin yapmadıkları
 
-- **Tek tek (one-off) yamaları kurmaz.** Setup klasöründe bulursa uyarı verir.
+- **One-off'ları online kurmaz.** Bazı one-off'lar veritabanı açıkken de kurulabilir; script hepsini kesinti içinde kurar. MRP için Oracle'ın önerdiği yol da budur.
 - **RAC ve Grid Infrastructure için değildir.** Yalnızca tek sunuculu veritabanı home'larını yamalar. Zip'in içindeki Grid parçalarını (OCW, ACFS gibi) görür ama kurmaz.
-- **Yedek almaz** ve kurulan yamayı geri almaz.
+- **Yedek almaz.** Kurulan RU ve OJVM yamasını da geri almaz.
