@@ -297,10 +297,26 @@ Aynı sunucuya ikinci bir veritabanı kurmak için yeni bir ayar dosyası hazır
 
 ---
 
+## Klasörlerin sahibi
+
+Oracle, dosyalarını `oracle` kullanıcısıyla yazar. Bu yüzden veri, FRA, yedek ve home klasörlerine `oracle` yazabilmelidir. Script bunu en başta, `--analyze` sırasında da kontrol eder:
+
+| Klasör ne durumda? | Script ne yapar? |
+|---|---|
+| Yok | Oluşturur, sahibini `oracle:oinstall` yapar. `BACKUP_DIR` hariç: onu siz oluşturursunuz |
+| Var, `oracle` yazabiliyor | Olduğu gibi kullanır |
+| Var, boş ve sahibi `root` (yeni bağlanan bir disk genelde böyledir) | Kurulum sırasında sahibini `oracle:oinstall` yapar |
+| Var, `oracle` yazamıyor; dolu ya da sahibi başka bir kullanıcı | Dokunmaz, durur ve çalıştırmanız gereken `chown` komutunu yazar |
+
+`chown` komutunu çalıştırmadan önce klasörü başka bir programın kullanmadığından emin olun.
+
+---
+
 ## Script neye dokunmaz?
 
 - **Var olan veritabanlarına dokunmaz.** SID kayıtlıysa ya da veritabanının klasörü doluysa başlamaz.
 - **Dolu bir home'un üstüne kurmaz.** Home düzgün kuruluysa onu kullanır, yarım kalmışsa durur.
+- **Dolu bir klasörün sahibini değiştirmez.** Yalnızca boş ve `root`'a ait bir klasörün sahibini değiştirir.
 - **Hiçbir şey silmez.** Yarım kalan bir kurulumdan ne kaldığını ve nasıl temizleneceğini yazar, silmek size kalır.
 - **Biten kurulumu değiştirmez.** Yeniden çalıştırırsanız yalnızca kontrol eder. Ayar dosyasını sonradan değiştirirseniz farkı gösterir, ama uygulamaz.
 

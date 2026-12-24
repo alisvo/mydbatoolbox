@@ -49,7 +49,7 @@ PASSWORD_LIFE_DAYS=""
 AWR_KEEP_DAYS=""
 CONTROL_FILE_KEEP_DAYS=""
 
-SCRIPT_VERSION="1.1.0"
+SCRIPT_VERSION="1.2.0"
 CONFIG_KEYS="ORACLE_BASE ORACLE_HOME INVENTORY_DIR SETUP_DIR TMP_DIR EDITION
 DB_NAME DB_DOMAIN DB_UNIQUE_NAME DB_SID CDB PDB_NAMES DB_TEMPLATE CHARACTERSET NCHARACTERSET
 DATA_DIR OMF ARCHIVELOG FRA_DIR FRA_SIZE_GB FORCE_LOGGING REDO_SIZE_MB REDO_GROUPS REDO_DIR_2
@@ -288,6 +288,76 @@ existing_parent() {
         path=$(dirname "$path")
     done
     echo "$path"
+}
+
+oracle_can_write() {
+    as_oracle test -w "$1" && as_oracle test -x "$1"
+}
+
+is_unused_root_dir() {
+    local content
+
+    [[ "$(stat -Lc %U "$1" 2>/dev/null)" == "root" ]] || return 1
+    content=$(find "$1/" -mindepth 1 -maxdepth 1 ! -name 'lost+found' 2>/dev/null) || return 1
+    [[ -z "$content" ]]
+}
+
+blocked_parent_of() {
+    local path=""
+    local part
+    local -a parts
+
+    IFS=/ read -ra parts <<<"$(dirname "$1")"
+    for part in ${parts[@]+"${parts[@]}"}; do
+        [[ -n "$part" ]] || continue
+        path+="/$part"
+        [[ -d "$path" ]] || return 0
+        if ! as_oracle test -x "$path"; then
+            echo "$path"
+            return 0
+        fi
+    done
+}
+
+check_directory() {
+    local name=$1
+    local path=$2
+    local blocked parent
+
+    [[ -n "$path" ]] || return 0
+    if [[ -e "$path" && ! -d "$path" ]]; then
+        record_error "$name $path is not a directory."
+        return 1
+    fi
+    blocked=$(blocked_parent_of "$path")
+    if [[ -n "$blocked" ]]; then
+        if [[ -d "$blocked" ]] && is_unused_root_dir "$blocked"; then
+            record_error "$name: $ORACLE_USER cannot enter $blocked. Run: chmod 755 $blocked"
+        else
+            record_error "$name: $ORACLE_USER cannot enter $blocked ($(stat -Lc '%U:%G, mode %a' "$blocked")). Give it the right to enter this directory."
+        fi
+        return 1
+    fi
+    parent=$(existing_parent "$path")
+    if [[ ! -w "$parent" ]]; then
+        record_error "$name: $parent is read-only."
+        return 1
+    fi
+    [[ -d "$path" ]] || return 0
+    oracle_can_write "$path" && return 0
+    if is_unused_root_dir "$path"; then
+        log "$name $path is empty and belongs to root. Its owner will become $ORACLE_USER:$INSTALL_GROUP."
+        return 0
+    fi
+    record_error "$name: $ORACLE_USER cannot write to $path ($(stat -Lc '%U:%G, mode %a' "$path")). It has files in it or belongs to another user, so its owner is not changed. If it is meant for this database, run: chown $ORACLE_USER:$INSTALL_GROUP $path"
+    return 1
+}
+
+existing_db_dirs() {
+    local dir
+    for dir in "$DATA_DIR" "$FRA_DIR" "$REDO_COPY_DIR"; do
+        [[ -n "$dir" && -d "$dir/$DB_FILES_NAME" ]] && echo "$dir/$DB_FILES_NAME"
+    done | sort -u
 }
 
 mount_of() {
@@ -979,6 +1049,9 @@ check_home() {
             ;;
         absent)
             if wants_software; then
+                check_directory ORACLE_BASE "$ORACLE_BASE"
+                check_directory ORACLE_HOME "$ORACLE_HOME"
+                [[ -e "$ORAINST_LOC" ]] || check_directory INVENTORY_DIR "$INVENTORY_DIR"
                 find_setup_files
                 need_space "$ORACLE_HOME" "$HOME_NEEDED_MB" "Oracle home"
                 [[ -n "$RU_LINE" ]] && need_space "$SETUP_DIR" 7000 "extracted patches"
@@ -1059,7 +1132,8 @@ check_existing_database() {
 }
 
 check_database() {
-    local redo_mb fra_mb
+    local redo_mb fra_mb dir
+    local -a db_dirs=()
 
     DB_FILES_NAME=${DB_UNIQUE_NAME^^}
     check_existing_database || return 1
@@ -1073,6 +1147,16 @@ check_database() {
     check_firewall
 
     if [[ "$DB_STATE" == "absent" ]]; then
+        check_directory DATA_DIR "$DATA_DIR"
+        check_directory FRA_DIR "$FRA_DIR"
+        [[ "$REDO_COPY_DIR" == "$FRA_DIR" ]] || check_directory REDO_DIR_2 "$REDO_COPY_DIR"
+        mapfile -t db_dirs < <(existing_db_dirs)
+        for dir in ${db_dirs[@]+"${db_dirs[@]}"}; do
+            check_directory "Database directory" "$dir"
+        done
+        if [[ "$BACKUP" == "yes" && -d "$BACKUP_DIR" ]]; then
+            check_directory BACKUP_DIR "$BACKUP_TARGET"
+        fi
         redo_mb=$((REDO_SIZE_MB * REDO_GROUPS))
         need_space "$DATA_DIR" "$((DATABASE_NEEDED_MB + redo_mb + ${#PDB_LIST[@]} * 1000))" "data files and redo"
         [[ -n "$REDO_COPY_DIR" ]] && need_space "$REDO_COPY_DIR" "$redo_mb" "second copy of the redo"
@@ -1311,7 +1395,11 @@ make_dirs_for() {
     for path in "$@"; do
         [[ -n "$path" ]] || continue
         make_dir "$path"
-        as_oracle test -w "$path" || stop_now "$ORACLE_USER cannot write to $path. Run: chown $ORACLE_USER:$INSTALL_GROUP $path"
+        if ! oracle_can_write "$path" && is_unused_root_dir "$path"; then
+            log "Changing the owner of the empty directory $path from root to $ORACLE_USER:$INSTALL_GROUP..."
+            chown "$ORACLE_USER:$INSTALL_GROUP" "$path" && chmod u+rwx "$path"
+        fi
+        oracle_can_write "$path" || stop_now "$ORACLE_USER cannot write to $path. Run: chown $ORACLE_USER:$INSTALL_GROUP $path"
     done
 }
 
@@ -1461,10 +1549,13 @@ create_database() {
     local rc dbid status
     local template="General_Purpose.dbc"
     local -a options=()
+    local -a db_dirs=()
 
     STEP="database creation"
     title "Creating the database $DB_UNIQUE_NAME"
     make_dirs_for "$DATA_DIR" "$FRA_DIR" "$REDO_COPY_DIR"
+    mapfile -t db_dirs < <(existing_db_dirs)
+    make_dirs_for ${db_dirs[@]+"${db_dirs[@]}"}
     [[ "$DB_TEMPLATE" == "dwh" ]] && template="Data_Warehouse.dbc"
 
     if [[ "$CDB" == "yes" ]]; then
@@ -1850,10 +1941,10 @@ setup_backup() {
     target=$(oracle_scripts_dir)
     config="$target/config/$DB_SID.cfg"
     make_dirs_for "$target" "$target/config" "$target/log"
-    if [[ ! -d "$BACKUP_TARGET" ]]; then
+    if [[ ! -d "$BACKUP_TARGET" ]] && ! as_oracle mkdir -m 750 "$BACKUP_TARGET" 2>/dev/null; then
         install -d -m 750 -o "$ORACLE_USER" -g "$INSTALL_GROUP" "$BACKUP_TARGET" || stop_now "$BACKUP_TARGET cannot be created."
     fi
-    as_oracle test -w "$BACKUP_TARGET" || stop_now "$ORACLE_USER cannot write to $BACKUP_TARGET."
+    make_dirs_for "$BACKUP_TARGET"
 
     if [[ "$BACKUP_SOURCE" != "$target" ]]; then
         tr -d '\r' <"$BACKUP_SOURCE/rman_backup.sh" >"$target/rman_backup.sh"
