@@ -1,0 +1,333 @@
+# Oracle yama scripti (`oracle_patch.sh`)
+
+Bu script, bir Oracle sunucusuna **Release Update (RU)** ve **OJVM** yamalarını baştan sona kurar. Elle yapıldığında on beş yirmi adım tutan işi tek komuta indirir:
+
+1. Neyin kurulu olduğuna ve neyin eksik olduğuna bakar
+2. Her şeyi veritabanı **çalışırken** kontrol eder ve hazırlar
+3. Veritabanını durdurur, yamaları kurar, yeniden açar
+4. Veritabanının içindeki değişiklikleri yapar (`datapatch`) ve sonucu doğrular
+
+Yapılacak bir şey yoksa hiçbir şeyi durdurmaz. Bu yüzden art arda çalıştırmak zararsızdır.
+
+```bash
+/root/oracle_patch.sh --analyze   # sadece bak, hiçbir şeyi değiştirme
+/root/oracle_patch.sh             # yamala
+```
+
+> Oracle Linux 9 üzerinde, 19.31'den 19.33'e geçiş yapılarak bir Data Guard (broker) çiftinde denendi.
+
+---
+
+## Bilmeniz gereken kelimeler
+
+| Kelime | Anlamı |
+|---|---|
+| **ORACLE_HOME** (home) | Oracle yazılımının kurulu olduğu klasör |
+| **RU** (Release Update) | Oracle'ın üç ayda bir çıkardığı ana yama paketi. `19.31` gibi numaralar bunu gösterir |
+| **OJVM** | Veritabanının içindeki Java için ayrı bir yama. RU ile aynı dönemlerde çıkar |
+| **Combo** | RU ile OJVM'in tek zip'te gelen hâli |
+| **OPatch** | Yamaları kuran Oracle aracı. Kendi yaması vardır: `p6880880` |
+| **datapatch** | Yazılım yamalandıktan sonra, değişikliklerin veritabanı içindeki kısmını yapan araç |
+| **oratab** | `/etc/oratab`. Sunucudaki veritabanlarının ve home'larının listesi |
+| **CDB / PDB** | Ana kapsayıcı veritabanı ve içindeki veritabanları |
+
+**Neden iki aşama var?** Yama önce dosyaları değiştirir (`opatch`). Bunun için veritabanı kapalı olmalıdır. Sonra veritabanının içindeki paketleri ve tabloları günceller (`datapatch`). Bunun için de veritabanı açık olmalıdır. İkinci aşama unutulursa yama yarım kalır.
+
+---
+
+## Başlamadan önce
+
+### 1. Zip dosyalarını koyun
+
+My Oracle Support'tan şunları indirin:
+
+| Dosya | Nedir |
+|---|---|
+| `p<numara>_190000_Linux-x86-64.zip` | RU + OJVM combo paketi (ya da ikisi ayrı ayrı) |
+| `p6880880_190000_Linux-x86-64.zip` | OPatch'in güncel sürümü |
+
+Dosyaları **setup klasörüne** koyun. Bu klasör, home'un bulunduğu diskin altındaki `setup` klasörüdür. Örneğin home `/u01/app/oracle/...` ise klasör `/u01/setup` olur.
+
+```bash
+mkdir -p /u01/setup
+chown oracle:oinstall /u01/setup /u01/setup/*.zip
+```
+
+Zip'leri açmanız gerekmez. Script içlerine bakar, gerekeni kendisi seçer ve açar. Klasörde eski yamalar da durabilir: her zaman en yenisi seçilir, kurulu olandan eskisine asla dönülmez.
+
+### 2. oratab'ı kontrol edin
+
+Script yalnızca satırı `:Y` ile biten veritabanlarını yönetir:
+
+```text
+PRIDB:/u01/app/oracle/product/19.0.0/dbhome_1:Y
+```
+
+Satır hiç yoksa script o veritabanını yamalamaz, yalnızca uyarır. Bu duruma en çok **Data Guard standby** sunucularında rastlanır: `RMAN DUPLICATE` ile kurulan standby oratab'a kendiliğinden yazılmaz. Satırı siz ekleyin.
+
+Satır `:N` ile bitiyorsa ama o veritabanı aynı home'dan çalışıyorsa, script home'u yamalamayı reddeder. Çünkü açık bir veritabanının altından yazılımı değiştirmek onu bozar.
+
+### 3. Gerekli paketler
+
+OPatch bazı programları yeniden derleyip bağlar (relink). Bunun için `make`, `ar`, `ld` ve `perl` gerekir.
+
+📍 `root`
+
+```bash
+dnf install -y make binutils perl-interpreter perl-File-Copy unzip
+```
+
+> **Oracle Linux 9'a dikkat:** `perl`, Oracle'ın ön hazırlık paketiyle birlikte **gelmez**. Eksik olursa OJVM yaması yarıda kalır ve home bozulur. Script bunu veritabanını durdurmadan önce kontrol eder.
+
+### 4. Yedek alın
+
+Script yedek **almaz**. Üretimde yamalamadan önce hem veritabanının hem de ORACLE_HOME'un yedeği olsun.
+
+---
+
+## Kullanım
+
+### Adım 1 — Scripti kopyalayın
+
+📍 `root`
+
+```bash
+cp oracle_patch.sh /root/
+chmod 700 /root/oracle_patch.sh
+```
+
+`root` ile çalıştırmanız önerilir. Script, Oracle komutlarını kendisi `oracle` kullanıcısıyla çalıştırır. `oracle` kullanıcısıyla da başlatabilirsiniz, ama o zaman systemd servisini yönetemez.
+
+### Adım 2 — Önce analiz edin
+
+```bash
+/root/oracle_patch.sh --analyze
+```
+
+Bu komut **hiçbir şeyi durdurmaz ve kurmaz**. Yalnızca gereken yamaları setup klasöründe açıp hazırlar. Bakım saatinden bir gün önce çalıştırmanız en iyisidir: eksik paket, yetersiz disk ya da çakışan bir yama varsa sorun çıkmadan öğrenirsiniz.
+
+Örnek çıktı (kısaltılmış):
+
+```text
+STEP 1: Analysing /u01/app/oracle/product/19.0.0/dbhome_1 (databases: PRIDBSTBY)
+Installed: RU 29517242 - Database Release Update : 19.3.0.0.190416 (29517242)
+Oracle version: 19, setup directory: /u01/setup
+RU 39034528 (19.31.0.0.260421): needed. Installed: 19.3.0.0.190416.
+OJVM 38906621 (19.31.0.0.260421): needed. Installed: none.
+Extracting patch 39034528 from p39062956_190000_Linux-x86-64.zip...
+opatch prereq CheckConflictAgainstOHWithDetail for 39034528: passed.
+opatch prereq CheckSystemSpace for 39034528: passed.
+==> Binary patching IS needed for this home.
+```
+
+En sondaki `RESULT` satırına bakın. Hata yazıyorsa listelenen sorunları giderip analizi tekrarlayın.
+
+> **"The conflict check needs the newer OPatch" uyarısı** görürseniz endişelenmeyin. Yeni yama, home'daki OPatch'ten daha yenisini istiyor demektir. Analiz hiçbir şeyi değiştirmediği için OPatch'i güncellemez. Asıl çalıştırmada önce OPatch güncellenir, sonra çakışma kontrolü yapılır, veritabanı ancak ondan sonra durdurulur.
+
+### Adım 3 — Yamalayın
+
+Oturum koparsa ekranı kaybetmemek için `tmux` ya da `screen` içinde çalıştırın:
+
+```bash
+/root/oracle_patch.sh
+```
+
+**Ne kadar sürer?** Denediğimiz küçük sanal makinede 19.31'den 19.33'e geçiş şöyleydi. Kendi sunucunuzda farklı olacaktır, ama oranlar fikir verir:
+
+| Aşama | Süre | Veritabanı |
+|---|---|---|
+| Analiz ve hazırlık | 1-2 dakika | Açık |
+| Durdurma, yama, açma | 8 dakika | **Kapalı** |
+| `datapatch` ve derleme | 6-7 dakika | Açık |
+
+### Adım 4 — Sonuca bakın
+
+Çıktının sonunda bir özet vardır:
+
+```text
+Summary
+Patched homes     : /u01/app/oracle/product/19.0.0/dbhome_1
+Log file          : /var/log/oracle_patch/oracle_patch_20261223_232543.log
+RESULT: SUCCESS - no errors recorded.
+```
+
+| `RESULT` satırı | Ne yapmalısınız |
+|---|---|
+| `SUCCESS - no errors recorded.` | Hiçbir şey, işlem tamam |
+| `SUCCESS, but read the warnings above.` | Yama kuruldu ama bakmanız gereken bir şey var. Örneğin kapalı bir PDB `datapatch` almamıştır |
+| `COMPLETED WITH n ERROR(S)` | Altındaki listeyi okuyun. Bkz. [Bir şey ters giderse](#bir-şey-ters-giderse) |
+
+Ekranda gördüğünüz her şey log dosyasında da vardır.
+
+---
+
+## Script sırasıyla ne yapar?
+
+```mermaid
+flowchart TD
+    A["1. Analiz<br/>(veritabanı açık)"] --> B{Yama gerekli mi?}
+    B -- Hayır --> F
+    B -- Evet --> C["2a. Listener ve veritabanını durdur"]
+    C --> D["2b. opatch: RU, sonra OJVM"]
+    D --> E["2c. Yeniden aç<br/>PDB'leri eski hâline getir"]
+    E --> F["3. datapatch + utlrp<br/>(yalnızca primary)"]
+    F --> G["Doğrula ve özetle"]
+```
+
+**1. Analiz.** Sorun çıkarabilecek her şey burada, veritabanı daha çalışırken kontrol edilir:
+
+- Kurulu yamalar ve setup klasöründeki en yeni RU ile OJVM
+- `make`, `perl` gibi gerekli programlar
+- Diskte yeterli yer
+- OPatch sürümü (eskiyse güncellenir, eski hâli `OPatch_bak_<tarih>` adıyla saklanır)
+- Yeni yama kurulu olanlarla çakışıyor mu
+
+Biri bile olumsuzsa o home'a **dokunulmaz** ve veritabanı durdurulmaz.
+
+**2. Yama kurulumu.** Script durdurmadan önce veritabanının durumunu, hangi PDB'lerin açık olduğunu ve hangi listener'ların çalıştığını not eder. Yamadan sonra hepsini aynı hâle getirir.
+
+**3. Veritabanı içindeki değişiklikler.** `datapatch` çalışır, ardından bozulan nesneler `utlrp` ile her açık PDB'de yeniden derlenir. Son olarak yamanın her PDB'de gerçekten `SUCCESS` olarak kaydedildiği kontrol edilir. Bozuk nesne sayısı yama öncesiyle karşılaştırılır.
+
+---
+
+## Durdurma ve başlatma: systemd mi, sqlplus mı?
+
+Script veritabanını iki yoldan biriyle durdurup başlatır:
+
+| Yöntem | Nasıl çalışır |
+|---|---|
+| `systemd` | Sizin hazırladığınız servisi kullanır: `systemctl stop` / `start` |
+| `sqlplus` | Listener'ı ve veritabanını kendisi durdurup başlatır |
+
+Varsayılan ayar `auto`'dur: servis (`oracle-db.service`) o anda çalışıyorsa `systemd`, yoksa `sqlplus` seçilir. Hangisinin seçildiği çıktının başında yazar:
+
+```text
+Stop/start method : sqlplus
+```
+
+Servisinizin adı farklıysa `--service` ile verin:
+
+```bash
+/root/oracle_patch.sh --service dbora.service
+```
+
+---
+
+## Data Guard ortamında kullanım
+
+Sıra önemlidir: **önce standby, sonra primary**.
+
+1. **Standby** sunucusunda scripti çalıştırın. `datapatch` bilerek atlanır, çünkü standby'a SQL değişikliği yapılamaz.
+2. **Primary** sunucusunda çalıştırın. `datapatch` burada çalışır, yaptığı değişiklikler redo ile standby'a da ulaşır.
+
+Broker kullanıyorsanız `sqlplus` yönteminde script şunları da yapar:
+
+| Sunucu | Durdurmadan önce | Açtıktan sonra |
+|---|---|---|
+| Primary | Redo gönderimini kapatır (`TRANSPORT-OFF`) | Geri açar (`TRANSPORT-ON`) |
+| Standby | Redo uygulamayı kapatır (`APPLY-OFF`) | Geri açar (`APPLY-ON`) |
+
+Bitince broker'dan kontrol edin:
+
+📍 `oracle`
+
+```bash
+dgmgrl /
+```
+
+```text
+DGMGRL> show configuration
+DGMGRL> show database pridb
+DGMGRL> show database pridbstby
+```
+
+`Intended State` satırında primary için `TRANSPORT-ON`, standby için `APPLY-ON` görmelisiniz.
+
+> `systemd` yönteminde bu Data Guard adımları yapılmaz; durdurma ve başlatma tamamen servisinize aittir.
+
+---
+
+## Bir şey ters giderse
+
+| Ne oldu | Script ne yapar | Siz ne yapmalısınız |
+|---|---|---|
+| Analizde sorun çıktı | Hiçbir şeyi durdurmaz | Yazan sorunu giderip tekrar çalıştırın |
+| `opatch` başarısız oldu, home sağlam | Veritabanını eski yamayla yeniden açar | Log'daki nedeni giderip tekrar çalıştırın |
+| `opatch` başarısız oldu, home bozulmuş olabilir | Veritabanını **açmaz** | Aşağıya bakın |
+| `datapatch` başarısız oldu | Veritabanı açık kalır, hata raporlanır | `$ORACLE_BASE/cfgtoollogs/sqlpatch` altındaki log'a bakın, sonra scripti tekrar çalıştırın |
+
+**Home bozulmuş olabilir ne demek?** `opatch` hata verince yaptıklarını geri almaya çalışır. Bunu da başaramazsa yazılımın bir kısmı eski, bir kısmı yeni kalır. Böyle bir yazılımla veritabanını açmak veriye zarar verebileceği için script açmaz ve şunu yazar:
+
+```text
+The home is NOT in a known good state after the failed opatch.
+NOT started: opatch failed and the home may be half patched.
+```
+
+1. Çıktıda `Log file location` ile gösterilen opatch log'unu açın ve ilk hatayı bulun. En sık neden eksik bir pakettir.
+2. Nedeni giderin.
+3. Scripti tekrar çalıştırın. Servis kapalı kaldığı için `systemd` kullanıyorsanız yöntemi açıkça yazın:
+
+```bash
+/root/oracle_patch.sh --control systemd
+```
+
+4. Yine olmazsa ORACLE_HOME'u yedekten geri dönün ya da Oracle Support'a başvurun.
+
+**`opatch` çalışırken Ctrl+C'ye basarsam?** Bir şey olmaz. Script yarım yama bırakmamak için o sırada kesmeyi yok sayar. Diğer adımlarda keserseniz, durdurduğu veritabanlarını yeniden açıp öyle çıkar.
+
+---
+
+## Seçenekler
+
+| Seçenek | Ne yapar |
+|---|---|
+| `--analyze` | Kontrol eder ve hazırlar, hiçbir şeyi değiştirmez |
+| `--home <klasör>` | Yalnızca bu home'u yamalar |
+| `--ru <numara>` | En yeni RU yerine bu numaralı olanı kullanır |
+| `--ojvm <numara>` | En yeni OJVM yerine bu numaralı olanı kullanır |
+| `--ojvm none` | OJVM'i dışarıda bırakır |
+| `--control <yöntem>` | `auto`, `systemd` ya da `sqlplus` |
+| `--service <ad>` | systemd servisinin adı |
+| `--config <dosya>` | Ayarları bir dosyadan okur |
+| `--help` | Kısa yardım |
+
+**Çıkış kodları** (bir zamanlayıcıdan çalıştırıyorsanız işinize yarar): `0` hatasız, `1` hatalarla bitti, `2` hiç başlayamadı.
+
+---
+
+## Ayarlar
+
+Ayarlar scriptin en başındadır. Scripti değiştirmek istemezseniz aynı isimlerle bir dosya hazırlayıp `--config` ile verin:
+
+```bash
+ORACLE_SERVICE="dbora.service"
+SETUP_DIR="/yama"
+```
+
+| Ayar | Varsayılan | Anlamı |
+|---|---|---|
+| `ORACLE_USER` | `oracle` | Oracle yazılımının sahibi |
+| `ORATAB` | `/etc/oratab` | oratab dosyasının yeri |
+| `SETUP_DIR` | boş | Zip'lerin klasörü. Boşsa home'un diskindeki `setup` |
+| `LOG_DIR` | boş | Boşsa `root` için `/var/log/oracle_patch`, `oracle` için `~/oracle_patch_logs` |
+| `CONTROL_METHOD` | `auto` | `auto`, `systemd` ya da `sqlplus` |
+| `ORACLE_SERVICE` | `oracle-db.service` | systemd servisinin adı |
+| `DB_START_TIMEOUT` | `300` | Servisten sonra veritabanının açılması için beklenecek süre (saniye) |
+| `RU_PATCH_ID` | boş | Belirli bir RU'nun numarası. Boşsa en yenisi |
+| `OJVM_PATCH_ID` | boş | Belirli bir OJVM'in numarası ya da `none`. Boşsa en yenisi |
+| `LISTENER_NAMES` | boş | Yönetilecek listener'lar. Boşsa çalışanlar bulunur |
+| `DG_PREPARE` | `yes` | Data Guard hazırlığı yapılsın mı |
+| `STANDBY_OPEN_MODE` | `previous` | Standby nasıl açılsın: `previous` (önceki gibi), `read_only`, `mount` |
+| `STANDBY_START_APPLY` | `yes` | Önceki durum bilinmiyorsa redo uygulama başlatılsın mı |
+| `DGMGRL_TIMEOUT` | `180` | Bir broker komutunun en uzun süresi (saniye) |
+| `BROKER_READY_TIMEOUT` | `120` | Veritabanı açıldıktan sonra broker'ın hazır olması için beklenecek süre (saniye) |
+| `START_AFTER_FAILED_PATCH` | `if_intact` | `if_intact`: home sağlamsa aç. `always`: her durumda aç (önerilmez) |
+| `UTLRP_WHEN_NOTHING_TO_PATCH` | `yes` | Yama gerekmese de bozuk nesneler derlensin mi |
+
+---
+
+## Scriptin yapmadıkları
+
+- **Tek tek (one-off) yamaları kurmaz.** Setup klasöründe bulursa uyarı verir.
+- **RAC ve Grid Infrastructure için değildir.** Yalnızca tek sunuculu veritabanı home'larını yamalar. Zip'in içindeki Grid parçalarını (OCW, ACFS gibi) görür ama kurmaz.
+- **Yedek almaz** ve kurulan yamayı geri almaz.
