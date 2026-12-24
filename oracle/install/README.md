@@ -7,7 +7,8 @@ Bu script, boş bir Linux sunucuya Oracle 19c yazılımını kurar ve veritaban�
 3. Listener'ı başlatır
 4. Veritabanını oluşturur
 5. Redo, arşiv, bellek gibi ayarları tamamlar, sunucu açılınca veritabanının da açılmasını sağlar
-6. İstediğiniz değerlerle gerçekleşenleri yan yana gösterir
+6. İsterseniz ilk yedeği alır ve düzenli yedeği kurar
+7. İstediğiniz değerlerle gerçekleşenleri yan yana gösterir
 
 ```bash
 ./oracle_install.sh --config proddb.conf --analyze   # sadece bak, hiçbir şeyi değiştirme
@@ -16,7 +17,7 @@ Bu script, boş bir Linux sunucuya Oracle 19c yazılımını kurar ve veritaban�
 
 **Kapsam:** tek sunucu, dosya sistemi, 19c. RAC, ASM ve Data Guard kurmaz.
 
-> Oracle Linux 9 üzerinde, 19.33 (Ekim 2026) RU + OJVM ile denendi.
+> Oracle Linux 8 ve 9 üzerinde, 19.33 (Ekim 2026) RU + OJVM ile denendi. OL8'de alınan ilk yedekten geri dönüş de denendi.
 
 ---
 
@@ -175,6 +176,35 @@ One-off ve MRP yamalarını bu script kurmaz. Onlar ve sonraki bütün RU'lar i�
 
 `AUTOSTART=yes` için [start_with_service_nonrac](../stop_start_scripts/start_with_service_nonrac/) klasöründeki `db_start.sh`, `db_stop.sh` ve `oracle-db.service` dosyalarını scriptin yanına koyun.
 
+### Yedek
+
+Arşiv açıkken dolan her redo dosyası FRA'da birikir. Onları silen bir şey yoksa FRA bir gün dolar ve **veritabanı durur**. Bu yüzden yedeği baştan kurun.
+
+| Ayar | Varsayılan | Açıklama |
+|---|---|---|
+| `BACKUP` | `no` | `yes` yazarsanız düzenli yedek kurulur ve ilk tam yedek hemen alınır |
+| `BACKUP_DIR` | — | Yedeklerin klasörü. **Önceden var olmalıdır.** Başka bir disk ya da NFS olsun |
+| `BACKUP_KEEP_DAYS` | `14` | Son kaç gün içindeki herhangi bir ana dönülebilsin |
+| `BACKUP_KEEP_WEEKLY_DAYS` | `91` | Haftalık tam yedek kaç gün saklansın |
+| `BACKUP_DAILY_TIME` | `19:30` | Günlük yedeğin saati |
+| `BACKUP_WEEKLY_TIME` | `23:00` | Çarşamba günü alınan haftalık yedeğin saati |
+
+Script bunun için [rman_backup](../rman_backup/readme.md) klasöründeki `rman_backup.sh` dosyasını kullanır. O dosyayı da scriptin yanına koyun. Yapılanlar:
+
+- `rman_backup.sh`, `oracle` kullanıcısının `~/scripts` klasörüne kopyalanır, ayarları `~/scripts/config/<SID>.cfg` dosyasına yazılır
+- `oracle` kullanıcısının crontab'ına üç satır eklenir: günlük, haftalık ve saatlik arşiv yedeği. Oradaki diğer satırlar korunur
+- Yedekler `BACKUP_DIR` içinde, veritabanının adını taşıyan klasöre gider
+
+### İlk gün ayarları
+
+Boş bırakırsanız Oracle'ın kendi değerleri kalır.
+
+| Ayar | Oracle'ın değeri | Açıklama |
+|---|---|---|
+| `PASSWORD_LIFE_DAYS` | `180` | Veritabanı şifrelerinin ömrü, gün olarak ya da `unlimited`. Süre dolunca uygulama kullanıcısı bağlanamaz. Karar vermeden önce şirketinizin güvenlik kuralına bakın |
+| `AWR_KEEP_DAYS` | `8` | Performans geçmişi kaç gün saklansın. AWR raporlarını kullanmak Diagnostics Pack lisansı ister |
+| `CONTROL_FILE_KEEP_DAYS` | `7` | Yedek kayıtları kaç gün hatırlansın. `BACKUP=yes` ise script bunu haftalık yedeğin süresinden uzun olacak şekilde kendisi ayarlar |
+
 ---
 
 ## Adım 3 — Önce analiz edin
@@ -200,7 +230,7 @@ SSH bağlantınız koparsa kurulum yarıda kalmasın diye `tmux` ya da `screen` 
 
 Script başta `SYS`, `SYSTEM` ve `PDBADMIN` şifrelerini sorar. Şifreler ekranda görünmez ve hiçbir yere yazılmaz. En az 8 karakter olmalı; küçük harf, büyük harf ve rakam içermelidir. Bundan sonra soru sormaz.
 
-**Ne kadar sürer?** Test ortamında yazılım 11, iki PDB'li veritabanı 31 dakika sürdü. Veritabanı adımında yüzde uzun süre aynı yerde kalabilir. Takılmamıştır: Oracle, yeni veritabanını o sırada yamalıyordur. Script her dakika hâlâ çalıştığını yazar.
+**Ne kadar sürer?** Test ortamında yazılım 6–12, iki PDB'li veritabanı 19–31 dakika sürdü. Veritabanı adımında yüzde uzun süre aynı yerde kalabilir. Takılmamıştır: Oracle, yeni veritabanını o sırada yamalıyordur. Script her dakika hâlâ çalıştığını yazar.
 
 **Hiç soru sormasın isterseniz** şifreleri bir dosyadan verin: 1. satır `SYS`, 2. satır `SYSTEM`, 3. satır `PDBADMIN`. Tek satır yazarsanız üçü de aynı olur. İşiniz bitince dosyayı silin.
 
@@ -224,6 +254,8 @@ FRA                    /u03/fra                           /u03/fra              
 Redo                   4 x 256 MB x 2                     4 x 256 MB x 2                     OK
 SGA (MB)               3328                               3328                               OK
 SGA in HugePages       yes                                yes                                OK
+Files without backup   0                                  0                                  OK
+Backup jobs in cron    3                                  3                                  OK
 Listener service       PRODDB READY                       PRODDB READY                       OK
 RU 39915792 in SQL     SUCCESS                            SUCCESS                            OK
 Invalid objects        0                                  0                                  OK
@@ -250,7 +282,7 @@ firewall-cmd --permanent --add-port=1521/tcp
 firewall-cmd --reload
 ```
 
-**Unutmayın:** script yedek kurmaz. Canlıya almadan önce [RMAN yedeğini](../rman_backup/readme.md) ayarlayın.
+**`BACKUP=no` ile kurduysanız** canlıya almadan önce [RMAN yedeğini](../rman_backup/readme.md) ayarlayın.
 
 ---
 
@@ -270,7 +302,7 @@ Aynı sunucuya ikinci bir veritabanı kurmak için yeni bir ayar dosyası hazır
 - **Var olan veritabanlarına dokunmaz.** SID kayıtlıysa ya da veritabanının klasörü doluysa başlamaz.
 - **Dolu bir home'un üstüne kurmaz.** Home düzgün kuruluysa onu kullanır, yarım kalmışsa durur.
 - **Hiçbir şey silmez.** Yarım kalan bir kurulumdan ne kaldığını ve nasıl temizleneceğini yazar, silmek size kalır.
-- **Yeniden çalıştırmak zararsızdır.** Kurulum bitmişse yalnızca kontrol eder.
+- **Biten kurulumu değiştirmez.** Yeniden çalıştırırsanız yalnızca kontrol eder. Ayar dosyasını sonradan değiştirirseniz farkı gösterir, ama uygulamaz.
 
 ---
 
@@ -282,7 +314,7 @@ Script hangi adımda durduğunu yazar. Sorunu çözün, sonra aynı komutu yenid
 |---|---|
 | Yazılım kurulurken | Home klasörü yarım kalır. İçinde sizin bir dosyanız olmadığından emin olup klasörü silin, yeniden çalıştırın |
 | Veritabanı oluşturulurken | Yeniden çalıştırdığınızda script neyi temizlemeniz gerektiğini yazar: önce `dbca -deleteDatabase` komutu, sonra dosya kalan klasörler. Temizleyip bir daha çalıştırın |
-| Son ayarlarda | Yeniden çalıştırın. Kaldığı yerden devam eder |
+| Son ayarlarda ya da ilk yedekte | Yeniden çalıştırın. Son ayarları baştan yapar, veritabanını bir kez kapatıp açar |
 
 ---
 
@@ -294,6 +326,7 @@ Script hangi adımda durduğunu yazar. Sorunu çözün, sonra aynı komutu yenid
 | `/var/lib/oracle_install/<SID>.state` | Scriptin hangi veritabanını oluşturduğu ve nerede kaldığı |
 | `<SETUP_DIR>/.oracle_install_stage/` | Açılmış yamalar. Kurulum bitince silebilirsiniz |
 | `$ORACLE_BASE/cfgtoollogs/dbca/` | Veritabanı oluşturma kayıtları |
+| `~oracle/scripts/log/` | Yedeklerin kayıtları |
 | `/etc/sysctl.d/98-oracle-hugepages.conf` | HugePages açıldıysa ayarı |
 
 Çıkış kodları: `0` hatasız, `1` hatayla bitti, `2` başlayamadı ve hiçbir şey değişmedi.

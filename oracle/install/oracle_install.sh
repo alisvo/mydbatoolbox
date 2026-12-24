@@ -38,11 +38,24 @@ INIT_PARAMS=""
 LISTENER_PORT="1521"
 AUTOSTART="yes"
 
-SCRIPT_VERSION="1.0.0"
+BACKUP="no"
+BACKUP_DIR=""
+BACKUP_KEEP_DAYS="14"
+BACKUP_KEEP_WEEKLY_DAYS="91"
+BACKUP_DAILY_TIME="19:30"
+BACKUP_WEEKLY_TIME="23:00"
+
+PASSWORD_LIFE_DAYS=""
+AWR_KEEP_DAYS=""
+CONTROL_FILE_KEEP_DAYS=""
+
+SCRIPT_VERSION="1.1.0"
 CONFIG_KEYS="ORACLE_BASE ORACLE_HOME INVENTORY_DIR SETUP_DIR TMP_DIR EDITION
 DB_NAME DB_DOMAIN DB_UNIQUE_NAME DB_SID CDB PDB_NAMES DB_TEMPLATE CHARACTERSET NCHARACTERSET
 DATA_DIR OMF ARCHIVELOG FRA_DIR FRA_SIZE_GB FORCE_LOGGING REDO_SIZE_MB REDO_GROUPS REDO_DIR_2
-MEMORY_PERCENT SGA_MB PGA_MB HUGEPAGES PROCESSES INIT_PARAMS LISTENER_PORT AUTOSTART"
+MEMORY_PERCENT SGA_MB PGA_MB HUGEPAGES PROCESSES INIT_PARAMS LISTENER_PORT AUTOSTART
+BACKUP BACKUP_DIR BACKUP_KEEP_DAYS BACKUP_KEEP_WEEKLY_DAYS BACKUP_DAILY_TIME BACKUP_WEEKLY_TIME
+PASSWORD_LIFE_DAYS AWR_KEEP_DAYS CONTROL_FILE_KEEP_DAYS"
 ORACLE_USER="oracle"
 INSTALL_GROUP="oinstall"
 ORATAB="/etc/oratab"
@@ -79,6 +92,8 @@ RU_LINE=""
 OJVM_LINE=""
 REDO_COPY_DIR=""
 SERVICE_SOURCE=""
+BACKUP_SOURCE=""
+BACKUP_TARGET=""
 HOST_FQDN=""
 OSDBA="dba"
 OSOPER=""
@@ -407,7 +422,7 @@ check_database_settings() {
         record_error "DB_DOMAIN is not a valid domain name: '$DB_DOMAIN'."
     fi
 
-    for name in CDB OMF ARCHIVELOG FORCE_LOGGING AUTOSTART; do
+    for name in CDB OMF ARCHIVELOG FORCE_LOGGING AUTOSTART BACKUP; do
         check_choice "$name" "${!name}" yes no
     done
     check_choice DB_TEMPLATE "$DB_TEMPLATE" general dwh
@@ -478,6 +493,9 @@ check_database_settings() {
         [[ "$item" =~ ^[a-z_][a-z0-9_]*=[^\;]+$ ]] || record_error "INIT_PARAMS must look like name=value;name=value without spaces. Problem: '$item'."
     done
 
+    check_first_day_settings
+    check_backup_settings
+
     memory_mb=$(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo)
     check_number MEMORY_PERCENT "$MEMORY_PERCENT" 10 85 || return 1
     if [[ -z "$SGA_MB" && -z "$PGA_MB" ]]; then
@@ -502,6 +520,56 @@ check_database_settings() {
         HUGEPAGES="no"
         (( SGA_MB >= 8192 )) && HUGEPAGES="yes"
     fi
+}
+
+check_first_day_settings() {
+    PASSWORD_LIFE_DAYS=${PASSWORD_LIFE_DAYS^^}
+    if [[ -n "$PASSWORD_LIFE_DAYS" && "$PASSWORD_LIFE_DAYS" != "UNLIMITED" ]]; then
+        check_number PASSWORD_LIFE_DAYS "$PASSWORD_LIFE_DAYS" 1 24000
+    fi
+    if [[ -n "$AWR_KEEP_DAYS" ]]; then
+        check_number AWR_KEEP_DAYS "$AWR_KEEP_DAYS" 8 36500
+        [[ "$EDITION" == "SE2" ]] && record_warning "AWR reports need the Diagnostics Pack, which cannot be bought for SE2."
+    fi
+    if [[ -n "$CONTROL_FILE_KEEP_DAYS" ]]; then
+        check_number CONTROL_FILE_KEEP_DAYS "$CONTROL_FILE_KEEP_DAYS" 1 365
+    fi
+}
+
+check_backup_settings() {
+    local name item
+
+    if [[ "$BACKUP" != "yes" ]]; then
+        if [[ "$ARCHIVELOG" == "yes" ]]; then
+            record_warning "BACKUP=no: nothing deletes the archive logs. When the FRA is full, the database stops. Set up a backup before you use this database."
+        fi
+        return 0
+    fi
+
+    [[ "$ARCHIVELOG" == "yes" ]] || record_error "BACKUP=yes needs ARCHIVELOG=yes."
+    BACKUP_DIR=${BACKUP_DIR%/}
+    if [[ -z "$BACKUP_DIR" ]]; then
+        record_error "BACKUP=yes needs BACKUP_DIR."
+    elif check_path BACKUP_DIR "$BACKUP_DIR"; then
+        for item in "$DATA_DIR" "$FRA_DIR"; do
+            [[ -n "$item" && ( "$BACKUP_DIR/" == "$item/"* || "$item/" == "$BACKUP_DIR/"* ) ]] &&
+                record_error "BACKUP_DIR must not be inside $item or contain it."
+        done
+        [[ -d "$BACKUP_DIR" ]] || record_error "BACKUP_DIR $BACKUP_DIR does not exist. Mount the backup disk or create the directory first."
+    fi
+    BACKUP_TARGET="$BACKUP_DIR/${DB_UNIQUE_NAME^^}"
+
+    check_number BACKUP_KEEP_DAYS "$BACKUP_KEEP_DAYS" 1 365
+    if check_number BACKUP_KEEP_WEEKLY_DAYS "$BACKUP_KEEP_WEEKLY_DAYS" 1 356; then
+        if [[ -z "$CONTROL_FILE_KEEP_DAYS" ]]; then
+            CONTROL_FILE_KEEP_DAYS=$((BACKUP_KEEP_WEEKLY_DAYS + 9))
+        elif [[ "$CONTROL_FILE_KEEP_DAYS" =~ ^[0-9]+$ ]] && (( CONTROL_FILE_KEEP_DAYS <= BACKUP_KEEP_WEEKLY_DAYS )); then
+            record_error "CONTROL_FILE_KEEP_DAYS must be larger than BACKUP_KEEP_WEEKLY_DAYS ($BACKUP_KEEP_WEEKLY_DAYS). Otherwise Oracle forgets the backups before they expire."
+        fi
+    fi
+    for name in BACKUP_DAILY_TIME BACKUP_WEEKLY_TIME; do
+        [[ "${!name}" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || record_error "$name must look like 19:30. It is '${!name}'."
+    done
 }
 
 running_only_this() {
@@ -1019,11 +1087,40 @@ check_database() {
                 record_warning "DATA_DIR and FRA_DIR are on the same disk. If this disk is lost, the archive logs are lost together with the database."
             fi
         fi
+        if [[ "$BACKUP" == "yes" && -d "$BACKUP_DIR" ]]; then
+            need_space "$BACKUP_DIR" 3000 "first backup"
+            if [[ "$(mount_of "$BACKUP_DIR")" == "$(mount_of "$DATA_DIR")" ]]; then
+                record_warning "BACKUP_DIR and DATA_DIR are on the same disk. If this disk is lost, the backups are lost together with the database."
+            fi
+        fi
         [[ "$(mount_of "$DATA_DIR")" == "/" ]] && record_warning "DATA_DIR $DATA_DIR is on the root file system. If the database fills it, the server stops working too."
     fi
 
     check_hugepages
     [[ "$AUTOSTART" == "yes" ]] && find_service_files
+    [[ "$BACKUP" == "yes" ]] && check_backup_tools
+    return 0
+}
+
+oracle_scripts_dir() {
+    echo "$(getent passwd "$ORACLE_USER" | cut -d: -f6)/scripts"
+}
+
+check_backup_tools() {
+    local dir
+
+    if ! command -v crontab >/dev/null; then
+        record_error "BACKUP=yes needs cron. Install the package cronie."
+    elif ! systemctl is-active --quiet crond 2>/dev/null; then
+        record_error "BACKUP=yes needs cron, but crond is not running. Run: systemctl enable --now crond"
+    fi
+    for dir in "$(oracle_scripts_dir)" "$SCRIPT_DIR" "$SETUP_DIR" "$SCRIPT_DIR/../rman_backup"; do
+        if [[ -r "$dir/rman_backup.sh" ]]; then
+            BACKUP_SOURCE=$(cd "$dir" && pwd)
+            return 0
+        fi
+    done
+    record_error "BACKUP=yes, but rman_backup.sh is not next to this script or in $SETUP_DIR."
 }
 
 listener_ora_is_usable() {
@@ -1190,6 +1287,11 @@ print_plan() {
     fi
     log "Redo:          $REDO_GROUPS groups x $REDO_SIZE_MB MB, second copy: ${REDO_COPY_DIR:-none}"
     log "Memory:        SGA $SGA_MB MB, PGA $PGA_MB MB, HugePages: $HUGEPAGES"
+    if [[ "$BACKUP" == "yes" ]]; then
+        log "Backup:        $BACKUP_TARGET, every day $BACKUP_DAILY_TIME (kept $BACKUP_KEEP_DAYS days), Wednesday $BACKUP_WEEKLY_TIME (kept $BACKUP_KEEP_WEEKLY_DAYS days)"
+    else
+        log "Backup:        none"
+    fi
     log "Other:         processes $PROCESSES, force logging $FORCE_LOGGING, listener port $LISTENER_PORT, autostart $AUTOSTART${INIT_PARAMS:+, $INIT_PARAMS}"
 }
 
@@ -1537,6 +1639,20 @@ configure_parameters() {
     fi
     sql_exec "alter system set local_listener='(ADDRESS=(PROTOCOL=TCP)(HOST=$HOST_FQDN)(PORT=$LISTENER_PORT))' scope=both" ||
         record_error "local_listener could not be set."
+    if [[ -n "$CONTROL_FILE_KEEP_DAYS" ]]; then
+        sql_exec "alter system set control_file_record_keep_time=$CONTROL_FILE_KEEP_DAYS scope=both" ||
+            record_error "control_file_record_keep_time could not be set."
+    fi
+    if [[ -n "$PASSWORD_LIFE_DAYS" ]]; then
+        for name in $(open_containers); do
+            sql_exec "alter profile default limit password_life_time $PASSWORD_LIFE_DAYS" "${name#-}" ||
+                record_error "PASSWORD_LIFE_TIME could not be set in $name."
+        done
+    fi
+    if [[ -n "$AWR_KEEP_DAYS" ]]; then
+        sql_exec "exec dbms_workload_repository.modify_snapshot_settings(retention => $AWR_KEEP_DAYS * 1440)" ||
+            record_error "The AWR retention could not be set."
+    fi
     for item in ${INIT_PARAMS//;/ }; do
         name=${item%%=*}
         log "  $item"
@@ -1545,7 +1661,7 @@ configure_parameters() {
 }
 
 configure_hugepages() {
-    local target
+    local target try
 
     [[ "$HUGEPAGES" == "yes" ]] || return 0
     STEP="HugePages"
@@ -1555,11 +1671,17 @@ configure_hugepages() {
         return 0
     fi
     echo "vm.nr_hugepages = $target" >"$HUGEPAGES_FILE"
-    sync
-    echo 1 >/proc/sys/vm/compact_memory 2>/dev/null
     sysctl -q -p "$HUGEPAGES_FILE"
+    for (( try = 0; try < 5 && $(meminfo HugePages_Total) < target; try++ )); do
+        [[ $try -eq 0 ]] && log "Only $(meminfo HugePages_Total) could be reserved, emptying the file cache and trying again..."
+        sync
+        echo 3 >/proc/sys/vm/drop_caches
+        echo 1 >/proc/sys/vm/compact_memory 2>/dev/null
+        sleep 2
+        sysctl -q -p "$HUGEPAGES_FILE"
+    done
     if (( $(meminfo HugePages_Total) < target )); then
-        record_warning "Only $(meminfo HugePages_Total) of $target HugePages could be reserved. The setting is in $HUGEPAGES_FILE; the rest comes after a reboot."
+        record_warning "Only $(meminfo HugePages_Total) of $target HugePages could be reserved. The setting is in $HUGEPAGES_FILE. Reboot the server, then run this script again."
     fi
 }
 
@@ -1595,7 +1717,7 @@ install_service() {
 
     [[ "$AUTOSTART" == "yes" && -n "$SERVICE_SOURCE" && "$SERVICE_SOURCE" != "installed" ]] || return 0
     STEP="autostart"
-    target="$(getent passwd "$ORACLE_USER" | cut -d: -f6)/scripts"
+    target=$(oracle_scripts_dir)
     log "Installing $SERVICE_NAME from $SERVICE_SOURCE..."
     install -d -m 755 -o "$ORACLE_USER" -g "$INSTALL_GROUP" "$target"
     for file in db_start.sh db_stop.sh "$SERVICE_NAME"; do
@@ -1700,6 +1822,75 @@ finish_database() {
     restart_database
     run_datapatch
     run_utlrp
+    [[ "$BACKUP" == "yes" ]] && setup_backup
+}
+
+files_without_backup() {
+    sql_value "select count(*) from v\$datafile d where not exists (select 1 from v\$backup_datafile b where b.file#=d.file# and b.incremental_level=0)"
+}
+
+backup_cron_lines() {
+    local command
+
+    command="$(oracle_scripts_dir)/rman_backup.sh $(oracle_scripts_dir)/config/$DB_SID.cfg"
+    echo "${BACKUP_DAILY_TIME#*:} ${BACKUP_DAILY_TIME%:*} * * * $command daily"
+    echo "${BACKUP_WEEKLY_TIME#*:} ${BACKUP_WEEKLY_TIME%:*} * * 3 $command weekly"
+    echo "20 * * * * $command arch"
+}
+
+oracle_crontab() {
+    crontab -u "$ORACLE_USER" -l 2>/dev/null
+}
+
+setup_backup() {
+    local target config channels=2
+
+    STEP="backup"
+    title "Backup"
+    target=$(oracle_scripts_dir)
+    config="$target/config/$DB_SID.cfg"
+    make_dirs_for "$target" "$target/config" "$target/log"
+    if [[ ! -d "$BACKUP_TARGET" ]]; then
+        install -d -m 750 -o "$ORACLE_USER" -g "$INSTALL_GROUP" "$BACKUP_TARGET" || stop_now "$BACKUP_TARGET cannot be created."
+    fi
+    as_oracle test -w "$BACKUP_TARGET" || stop_now "$ORACLE_USER cannot write to $BACKUP_TARGET."
+
+    if [[ "$BACKUP_SOURCE" != "$target" ]]; then
+        tr -d '\r' <"$BACKUP_SOURCE/rman_backup.sh" >"$target/rman_backup.sh"
+        chown "$ORACLE_USER:$INSTALL_GROUP" "$target/rman_backup.sh"
+        chmod 750 "$target/rman_backup.sh"
+    fi
+    if [[ -e "$config" ]]; then
+        log "$config exists, it is not overwritten."
+    else
+        [[ "$EDITION" == "SE2" ]] && channels=1
+        as_oracle tee "$config" >/dev/null <<EOF
+ORACLE_SID=$DB_SID
+ORACLE_BASE=$ORACLE_BASE
+ORACLE_HOME=$ORACLE_HOME
+BACKUP_LOC=$BACKUP_TARGET
+LOG_DIR=$target/log
+PARALLELISM=$channels
+PITR_RET=$BACKUP_KEEP_DAYS
+WEEKLY_RET=$BACKUP_KEEP_WEEKLY_DAYS
+ARCH_LOCAL_RET=2
+LOG_RET=30
+L0_DAY=7
+LOCK_WAIT_MIN=360
+ARCH_DELETION_POLICY="BACKED UP 1 TIMES TO DEVICE TYPE DISK"
+EOF
+    fi
+
+    if [[ "$(files_without_backup)" != "0" ]]; then
+        log "Taking the first full backup into $BACKUP_TARGET..."
+        if ! run_with_heartbeat "The backup" as_oracle "$target/rman_backup.sh" "$config" l0; then
+            record_error "The first backup failed. See $target/log."
+            return 1
+        fi
+    fi
+    if ! oracle_crontab | grep -F "$config " >/dev/null; then
+        { oracle_crontab; backup_cron_lines; } | crontab -u "$ORACLE_USER" - || record_error "The backup could not be added to the crontab of $ORACLE_USER."
+    fi
 }
 
 compare() {
@@ -1764,6 +1955,20 @@ verify_database() {
         used=$(sql_value "select value from v\$parameter where name='use_large_pages'")
         actual=$(( ($(meminfo HugePages_Total) - $(meminfo HugePages_Free) + $(meminfo HugePages_Rsvd)) * $(meminfo Hugepagesize) / 1024 ))
         compare "SGA in HugePages" "yes" "$([[ "$used" != "FALSE" ]] && (( actual >= SGA_MB )) && echo yes || echo "no ($actual MB used)")"
+    fi
+    if [[ -n "$PASSWORD_LIFE_DAYS" ]]; then
+        for name in $(open_containers); do
+            compare "Password life${name:+ }${name#-}" "$PASSWORD_LIFE_DAYS" \
+                "$(sql_value "select limit from dba_profiles where profile='DEFAULT' and resource_name='PASSWORD_LIFE_TIME'" "${name#-}")"
+        done
+    fi
+    [[ -n "$AWR_KEEP_DAYS" ]] && compare "AWR retention (days)" "$AWR_KEEP_DAYS" \
+        "$(sql_value "select extract(day from retention) from dba_hist_wr_control where dbid=(select dbid from v\$database)")"
+    [[ -n "$CONTROL_FILE_KEEP_DAYS" ]] && compare "Control file keep time" "$CONTROL_FILE_KEEP_DAYS" \
+        "$(sql_value "select value from v\$parameter where name='control_file_record_keep_time'")"
+    if [[ "$BACKUP" == "yes" ]]; then
+        compare "Files without backup" "0" "$(files_without_backup)"
+        compare "Backup jobs in cron" "3" "$(oracle_crontab | grep -cF "/config/$DB_SID.cfg ")"
     fi
     wait_for_service
     compare "Listener service" "$DB_UNIQUE_NAME READY" "$(listener_status)"
