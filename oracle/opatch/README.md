@@ -14,7 +14,9 @@ Yapılacak bir şey yoksa hiçbir şeyi durdurmaz. Bu yüzden art arda çalışt
 /root/oracle_patch.sh             # yamala
 ```
 
-> Oracle Linux 9 üzerinde, bir Data Guard (broker) çiftinde denendi: 19.31'den 19.33'e geçiş ve 19.33 üzerine Aralık 2026 MRP'si.
+Kesintiyi kısaltmak isterseniz yamayı home'un bir kopyasına kurup veritabanını oraya taşıyabilir: [Out-of-place](#out-of-place-yeni-bir-homea-yama-kurmak).
+
+> Oracle Linux 9 üzerinde, bir Data Guard (broker) çiftinde denendi: 19.31'den 19.33'e geçiş ve 19.33 üzerine Aralık 2026 MRP'si. Out-of-place yöntemi aynı geçişle Oracle Linux 8 üzerinde denendi.
 
 ---
 
@@ -99,7 +101,7 @@ cp oracle_patch.sh /root/
 chmod 700 /root/oracle_patch.sh
 ```
 
-`root` ile çalıştırmanız önerilir. Script, Oracle komutlarını kendisi `oracle` kullanıcısıyla çalıştırır. `oracle` kullanıcısıyla da başlatabilirsiniz, ama o zaman systemd servisini yönetemez.
+`root` ile çalıştırmanız önerilir (out-of-place yöntemi için zorunludur). Script, Oracle komutlarını kendisi `oracle` kullanıcısıyla çalıştırır. `oracle` kullanıcısıyla da başlatabilirsiniz, ama o zaman systemd servisini yönetemez.
 
 ### Adım 2 — Önce analiz edin
 
@@ -259,6 +261,135 @@ Son durumda iki yolunuz var: Oracle Support'tan one-off'un yeni RU için olan s�
 
 ---
 
+## Out-of-place: yeni bir home'a yama kurmak
+
+Buraya kadar anlatılan yöntemde yama, kullandığınız home'un **üstüne** kurulur ve veritabanı bu sürede kapalı kalır. Buna **in-place** denir.
+
+**Out-of-place** yöntemde ise home'un bir kopyası çıkarılır ve yamalar bu kopyaya kurulur. Veritabanı bu sırada eski home'dan çalışmaya devam eder. Kesintide yalnızca kapatılıp yeni home'dan açılır.
+
+| | In-place | Out-of-place |
+|---|---|---|
+| Veritabanı ne kadar kapalı? | Yama kurulurken (denememizde 8 dakika) | Yalnızca kapanıp açılırken (denememizde 1 dakika) |
+| Yama kurulumu hata verirse | Home bozulabilir | Veritabanı etkilenmez, eski home'dan çalışmaya devam eder |
+| Eskiye dönmek | Home'u yedekten geri dönmek gerekir | Tek komut |
+| Disk | Az | Home'un yaklaşık iki katı kadar boş yer gerekir |
+
+> `datapatch` iki yöntemde de veritabanı **açıkken** çalışır ve aynı süreyi alır.
+
+### Adım 1 — Analiz edin
+
+📍 `root`
+
+```bash
+/root/oracle_patch.sh --new-home /u01/app/oracle/product/19.0.0/dbhome_2 --analyze
+```
+
+`--new-home` ile yazdığınız klasör ya hiç olmamalı ya da boş olmalıdır. Sunucuda birden fazla home varsa hangisini taşıyacağınızı `--home` ile söyleyin.
+
+Analiz, eski home'un yolunun geçtiği dosyaları da listeler (`.bash_profile`, yedek scriptlerinin ayarları, crontab gibi). Script bunları **değiştirmez**, taşımadan sonra siz düzeltirsiniz.
+
+### Adım 2 — Yeni home'u önceden hazırlayın
+
+```bash
+/root/oracle_patch.sh --new-home /u01/app/oracle/product/19.0.0/dbhome_2 --prepare
+```
+
+Bu adım hiçbir şeyi durdurmaz. Denediğimiz küçük sanal makinede yaklaşık 20 dakika sürdü. Bakım saatinden önce, örneğin bir gün önce yapabilirsiniz:
+
+1. Çalışan home'dan bir kopya çıkarır (Oracle'ın **gold image** yöntemi)
+2. Kopyayı yeni klasöre kurar
+3. OPatch'i günceller; RU, OJVM ve one-off yamaları yeni home'a kurar
+
+### Adım 3 — Bakım saatinde taşıyın
+
+Aynı komutu `--prepare` olmadan çalıştırın:
+
+```bash
+/root/oracle_patch.sh --new-home /u01/app/oracle/product/19.0.0/dbhome_2
+```
+
+1. Listener'ı ve veritabanını durdurur
+2. Ayar dosyalarını yeni home'a kopyalar: spfile, parola dosyası, broker dosyaları ve `network/admin` klasörü. İçlerinde eski home'un yolu geçiyorsa düzeltir
+3. `/etc/oratab` satırını yeni home'a çevirir
+4. Listener'ı ve veritabanını yeni home'dan açar
+5. `datapatch` ve `utlrp` çalıştırır
+6. Veritabanındaki **directory** nesnelerinden eski home'un içini gösterenleri yeni home'a çevirir (Oracle'ın `utlfixdirs.sql` scripti)
+
+> 6. adım, sizin oluşturduğunuz directory nesnelerini de kapsar. Eski home'un içindeki bir klasörü gösteren bir directory'niz varsa, o klasördeki dosyaları yeni home'a siz kopyalayın.
+
+`--prepare` adımını atlarsanız bu komut hazırlığı da kendisi yapar.
+
+**Yeni home'dan açılamazsa** script kendiliğinden eski home'a döner ve veritabanını oradan açar. Bu noktada veritabanının içinde henüz hiçbir şey değişmemiştir.
+
+### Adım 4 — Sonrasında
+
+- Uyarılarda adı geçen dosyaları düzeltin. En önemlisi `oracle` kullanıcısının `.bash_profile` dosyasıdır: içindeki `ORACLE_HOME` eski home'u göstermeye devam eder.
+
+### Eski home'a dönmek
+
+Taşımadan sonra bir sorun çıkarsa:
+
+📍 `root`
+
+```bash
+/root/oracle_patch.sh --switch-back /u01/app/oracle/product/19.0.0/dbhome_1
+```
+
+Veritabanı eski home'dan açılır. `datapatch`, yeni yamaların veritabanı içindeki kısmını geri alır. Komuta `--analyze` eklerseniz yalnızca kontrol eder.
+
+### Eski home'u kaldırmak
+
+Script eski home'u silmez, çünkü geri dönmek için ona ihtiyacınız olabilir. Birkaç gün bekleyin. Her şey yolundaysa Oracle'ın kendi aracıyla kaldırın.
+
+**1.** Eski home'u artık kimsenin kullanmadığından emin olun. Bu komutlar hiçbir satır yazmamalıdır:
+
+📍 `root`
+
+```bash
+grep '/dbhome_1:' /etc/oratab
+ls -l /proc/[0-9]*/exe 2>/dev/null | grep '/dbhome_1/'
+```
+
+**2.** Aracı çalıştırın:
+
+📍 `oracle`
+
+```bash
+cd /tmp
+unset ORACLE_HOME ORACLE_SID
+export CV_ASSUME_DISTID=OEL7.8
+/u01/app/oracle/product/19.0.0/dbhome_1/deinstall/deinstall
+```
+
+**3.** Sorulara şöyle cevap verin:
+
+| Soru | Cevap |
+|---|---|
+| `Specify all Single Instance listeners that are to be de-configured` | `.` (nokta) |
+| `Do you want to continue? (y\|n)` | `y` |
+| `Specify the list of database names that are configured in this Oracle home` | Boş bırakıp Enter'a basın |
+| `Do you want to continue (y - yes, n - no)?` | Özette doğru home yazıyorsa `y` |
+
+> **İlk soruda doğrudan Enter'a basmayın.** Araç, yeni home'dan çalışan `LISTENER`'ı da kaldırılacaklar listesine koyar. Nokta yazmak listeyi boşaltır.
+
+### Ne zaman kullanamazsınız?
+
+Script şu durumlarda başlamaz:
+
+- Sunucuda Grid Infrastructure varsa (RAC, ASM, Oracle Restart)
+- Home "read-only home" olarak kurulmuşsa
+- Veritabanı kapalıysa
+- spfile'daki bir parametre eski home'un içini gösteriyorsa. Hangisi olduğunu yazar
+
+### Data Guard ile
+
+- **Taşırken** önce standby, sonra primary.
+- **Geri dönerken** önce primary, sonra standby.
+
+`--prepare` adımını iki sunucuda da önceden yapabilirsiniz. Ayrıntılar için: [Data Guard ortamında kullanım](#data-guard-ortamında-kullanım).
+
+---
+
 ## Durdurma ve başlatma: systemd mi, sqlplus mı?
 
 Script veritabanını iki yoldan biriyle durdurup başlatır:
@@ -363,6 +494,9 @@ NOT started: opatch failed and the home may be half patched.
 | `--oneoff <numaralar>` | Yalnızca bu one-off'ları kurar (virgülle ayrılır, MRP numarası da olur) |
 | `--oneoff none` | One-off kurmaz |
 | `--rollback <numaralar>` | Kurulu one-off'ları geri alır (virgülle ayrılır) |
+| `--new-home <klasör>` | Out-of-place: home'u bu klasöre kopyalar, kopyayı yamalar, veritabanını oraya taşır |
+| `--prepare` | `--new-home` ile: yalnızca yeni home'u hazırlar, hiçbir şeyi durdurmaz |
+| `--switch-back <klasör>` | Veritabanını eski home'a geri taşır |
 | `--control <yöntem>` | `auto`, `systemd` ya da `sqlplus` |
 | `--service <ad>` | systemd servisinin adı |
 | `--config <dosya>` | Ayarları bir dosyadan okur |
@@ -409,4 +543,4 @@ SETUP_DIR="/yama"
 
 - **One-off'ları online kurmaz.** Bazı one-off'lar veritabanı açıkken de kurulabilir; script hepsini kesinti içinde kurar. MRP için Oracle'ın önerdiği yol da budur.
 - **RAC ve Grid Infrastructure için değildir.** Yalnızca tek sunuculu veritabanı home'larını yamalar. Zip'in içindeki Grid parçalarını (OCW, ACFS gibi) görür ama kurmaz.
-- **Yedek almaz.** Kurulan RU ve OJVM yamasını da geri almaz.
+- **Yedek almaz.** In-place kurulan RU ve OJVM yamasını da geri almaz. Out-of-place yöntemde ise `--switch-back` ile eski home'a dönebilirsiniz.

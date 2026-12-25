@@ -25,11 +25,19 @@ BROKER_READY_TIMEOUT=120
 START_AFTER_FAILED_PATCH="if_intact"
 UTLRP_WHEN_NOTHING_TO_PATCH="yes"
 
-SCRIPT_VERSION="5.1.0"
+SCRIPT_VERSION="5.2.0"
 BASE_PATH=$PATH
 ORIG_TNS_ADMIN=${TNS_ADMIN:-}
 ANALYZE_ONLY="no"
 ONLY_HOME=""
+NEW_HOME=""
+PREPARE_ONLY="no"
+SWITCH_BACK_HOME=""
+HOME_MARKER=".oracle_patch_home"
+MOVED_FROM=""
+MOVE_STAMP=""
+IMAGE_DIR=""
+SKIP_SQL="no"
 CONTROL=""
 STAGE_NAME=".oracle_patch_stage"
 LOG_FILE=""
@@ -53,6 +61,7 @@ declare -a FAILED_HOMES=()
 declare -a PARTIAL_HOMES=()
 declare -a RESTARTED_HOMES=()
 declare -a STAGE_DIRS=()
+declare -a MOVED_FILES=()
 declare -A DAMAGED_HOMES=()
 declare -A SETUP_SCAN=()
 declare -A PLAN=()
@@ -82,6 +91,9 @@ Usage: oracle_patch.sh [options]
   --ojvm PATCH_ID|none   use this OJVM patch, or leave OJVM out
   --oneoff IDS|none      install only these one-off patches (comma separated), or none
   --rollback IDS         roll back these installed one-off patches (comma separated)
+  --new-home DIR         out-of-place: copy the home to DIR, patch DIR, move the databases to it
+  --prepare              with --new-home: only create and patch DIR, stop nothing
+  --switch-back DIR      move the databases back to the older home DIR
   --help                 show this text
 
 Exit codes: 0 = no errors, 1 = finished with errors, 2 = could not start
@@ -196,7 +208,7 @@ running_sids_of_home() {
         exe=$(readlink "/proc/$pid/exe" 2>/dev/null)
         if [[ -n "$exe" ]]; then
             [[ "$exe" == "$oh/bin/oracle"* ]] && echo "$sid"
-        elif oratab_entries | grep -qF "$sid|$oh|"; then
+        elif grep -qF "$sid|$oh|" <<<"$(oratab_entries)"; then
             echo "$sid"
         fi
     done < <(pgrep -af '^ora_pmon_' 2>/dev/null)
@@ -1406,9 +1418,12 @@ analyze_home() {
     local oh=$1
     local base installed scan major line
     local kind id ids version minimum zip path rest description planned_ru planned_ojvm
-    local opatch_version dir plan="" opatch_too_old="no" result=0
+    local opatch_version dir plan="" opatch_too_old="no" result=0 read_only="no"
     local -a needed=()
 
+    if [[ "$ANALYZE_ONLY" == "yes" || ( -n "$NEW_HOME" && "$oh" != "$NEW_HOME" ) ]]; then
+        read_only="yes"
+    fi
     setup_env "" "$oh"
 
     if [[ ! -x "$oh/bin/oracle" ]]; then
@@ -1453,7 +1468,9 @@ analyze_home() {
     fi
 
     check_build_tools "$oh" || return 1
-    check_unmanaged_databases "$oh" || return 1
+    if [[ -z "$NEW_HOME" ]]; then
+        check_unmanaged_databases "$oh" || return 1
+    fi
 
     [[ -n "$DECIDED_ROLLBACK" ]] && plan+="ROLLBACK|$DECIDED_ROLLBACK|$oh"$'\n'
     for line in ${needed[@]+"${needed[@]}"}; do
@@ -1470,7 +1487,7 @@ analyze_home() {
     fi
 
     find_opatch_zip "$base"
-    if [[ "$ANALYZE_ONLY" == "no" ]]; then
+    if [[ "$read_only" == "no" ]]; then
         update_opatch "$oh" || return 1
     fi
     opatch_version=$(opatch_version_of "$oh/OPatch")
@@ -1478,7 +1495,7 @@ analyze_home() {
         IFS='|' read -r kind id version minimum zip path rest <<<"$line"
         [[ -n "$minimum" ]] || continue
         if [[ -z "$opatch_version" ]] || version_newer "$minimum" "$opatch_version"; then
-            if [[ "$ANALYZE_ONLY" == "yes" && -n "$OPATCH_ZIP_VERSION" ]] && ! version_newer "$minimum" "$OPATCH_ZIP_VERSION"; then
+            if [[ "$read_only" == "yes" && -n "$OPATCH_ZIP_VERSION" ]] && ! version_newer "$minimum" "$OPATCH_ZIP_VERSION"; then
                 log "$kind $id needs OPatch $minimum, the home has ${opatch_version:-unknown}. The real run updates it to $OPATCH_ZIP_VERSION."
                 opatch_too_old="yes"
             else
@@ -1488,7 +1505,9 @@ analyze_home() {
         fi
     done
 
-    if [[ "$opatch_too_old" == "yes" ]]; then
+    if [[ "$opatch_too_old" == "yes" && "$ANALYZE_ONLY" == "no" ]]; then
+        log "The conflict check is done in the new home, after OPatch is updated there."
+    elif [[ "$opatch_too_old" == "yes" ]]; then
         record_warning "[$oh] The conflict check needs the newer OPatch. It is done at the start of the real run, before anything is stopped."
     else
         while IFS='|' read -r kind id dir; do
@@ -1686,6 +1705,573 @@ patch_with_sqlplus() {
     done
 }
 
+home_pattern() {
+    printf '%s\\([^A-Za-z0-9_.-]\\|$\\)' "${1//./\\.}"
+}
+
+mentions_home() {
+    grep -q -- "$(home_pattern "$2")" "$1" 2>/dev/null
+}
+
+replace_home_in_file() {
+    local file=$1
+    local from=$2
+    local to=$3
+    local pattern
+
+    pattern=$(home_pattern "$from")
+    sed -i -e "s#$pattern#$to\\1#g" "$file"
+}
+
+is_empty_dir() {
+    [[ ! -e "$1" ]] || [[ -d "$1" && -z "$(ls -A "$1")" ]]
+}
+
+existing_parent() {
+    local path=$1
+    while [[ ! -d "$path" ]]; do
+        path=$(dirname "$path")
+    done
+    echo "$path"
+}
+
+home_options() {
+    local oh=$1
+    ar -t "$oh/rdbms/lib/libknlopt.a" 2>/dev/null | sort
+    find "$oh/rdbms/lib/odm" -type f -o -type l 2>/dev/null | sed 's|.*/||' | sort
+}
+
+home_group() {
+    sed -n "s/^[[:space:]]*#define[[:space:]]*SS_$2_GRP[[:space:]]*\"\\(.*\\)\".*/\\1/p" "$1/rdbms/lib/config.c" | head -1
+}
+
+files_with_old_home() {
+    local oh=$1
+    local user_dir file
+
+    user_dir=$(getent passwd "$ORACLE_USER" | cut -d: -f6)
+    {
+        find /etc/systemd/system /etc/init.d -maxdepth 2 -type f -size -200k 2>/dev/null
+        find "$user_dir" -maxdepth 4 -type f -size -200k \( -name '.bash*' -o -name '.profile' -o -name '*.env' -o -name '*.cfg' -o -name '*.conf' -o -name '*.sh' \) ! -name '.bash_history' 2>/dev/null
+        find /var/spool/cron -type f 2>/dev/null
+    } | sort -u | while IFS= read -r file; do
+        mentions_home "$file" "$oh" && echo "$file"
+    done
+}
+
+check_source_home() {
+    local oh=$1
+    local target=$2
+    local sid status config parameters file result=0
+
+    if [[ -e /etc/oracle/ocr.loc || -e /etc/oracle/olr.loc ]]; then
+        record_error "Grid Infrastructure is installed here. Moving databases to another home is only for servers without it."
+        return 1
+    fi
+    if [[ "$target/" == "$oh/"* || "$oh/" == "$target/"* ]]; then
+        record_error "$target and $oh must be two separate directories."
+        return 1
+    fi
+    setup_env "" "$oh"
+    config=$(as_oracle "$oh/bin/orabaseconfig" 2>/dev/null)
+    if [[ "$config" != "$oh" ]]; then
+        record_error "[$oh] This is a read-only home (its configuration is in ${config:-an unknown place}). Moving it is not supported by this script."
+        return 1
+    fi
+
+    for sid in $(sids_for_home "$oh"); do
+        status=$(get_db_status "$sid" "$oh")
+        if [[ "$status" != "OPEN" && "$status" != "MOUNTED" ]]; then
+            record_error "[$sid] The database must be running before it is moved to another home (status: $status)."
+            result=1
+            continue
+        fi
+        parameters=$(sql_value "$sid" "$oh" "select name||'='||value from v\$spparameter where isspecified='TRUE' and instr(value||'/', '$oh/') > 0")
+        if [[ -n "$parameters" ]]; then
+            record_error "[$sid] These parameters point into $oh: $parameters. Reset them or move the files out of the home first."
+            result=1
+        fi
+    done
+    for sid in $(running_sids_of_home "$oh"); do
+        in_list "$sid" $(sids_for_home "$oh") || record_warning "[$oh] Instance $sid has no ':Y' line in $ORATAB. It is not moved and stays on the old home."
+    done
+    if [[ "$ANALYZE_ONLY" == "yes" ]]; then
+        while IFS= read -r file; do
+            record_warning "$file mentions $oh. Correct it yourself after the databases are moved."
+        done < <(files_with_old_home "$oh")
+    fi
+    return $result
+}
+
+check_space_for_new_home() {
+    local oh=$1
+    local base=$2
+    local size parent stage_free home_free needed
+
+    size=$(du -sk "$oh" 2>/dev/null | cut -f1)
+    parent=$(existing_parent "$NEW_HOME")
+    stage_free=$(df -Pk "$base" | awk 'NR == 2 {print $4}')
+    home_free=$(df -Pk "$parent" | awk 'NR == 2 {print $4}')
+    needed=$((size * 12 / 10 + 2097152))
+    if [[ "$(df -Pk "$base" | awk 'NR == 2 {print $6}')" == "$(df -Pk "$parent" | awk 'NR == 2 {print $6}')" ]]; then
+        needed=$((needed + size * 6 / 10))
+    elif (( size * 6 / 10 > stage_free )); then
+        record_error "Not enough space in $base for the copy of the home: $((size * 6 / 10240)) MB needed, $((stage_free / 1024)) MB free."
+        return 1
+    fi
+    if (( needed > home_free )); then
+        record_error "Not enough space for the new home in $parent: $((needed / 1024)) MB needed, $((home_free / 1024)) MB free."
+        return 1
+    fi
+    log "Space for the new home: $((needed / 1024)) MB needed, $((home_free / 1024)) MB free."
+}
+
+installer_distribution() {
+    local major
+
+    if [[ -n "${CV_ASSUME_DISTID:-}" ]]; then
+        echo "$CV_ASSUME_DISTID"
+        return 0
+    fi
+    major=$(sed -n 's/^VERSION_ID="\{0,1\}\([0-9]*\).*/\1/p' /etc/os-release 2>/dev/null)
+    if [[ "$major" == "9" ]]; then
+        echo "OL8"
+    else
+        echo "OEL7.8"
+    fi
+}
+
+explain_unfinished_home() {
+    local oh=$1
+    local inventory
+
+    inventory=$(sed -n 's/^inventory_loc=//p' /etc/oraInst.loc 2>/dev/null)
+    log "Check that $NEW_HOME holds nothing you need. Then remove it with:"
+    if grep -qF "LOC=\"$NEW_HOME\"" "$inventory/ContentsXML/inventory.xml" 2>/dev/null; then
+        log "  su - $ORACLE_USER -c '$oh/oui/bin/runInstaller -silent -detachHome ORACLE_HOME=$NEW_HOME'"
+    fi
+    log "  rm -rf $NEW_HOME"
+}
+
+check_new_home() {
+    local oh=$1
+    local base
+
+    if [[ -e "$NEW_HOME/$HOME_MARKER" ]]; then
+        log "$NEW_HOME was created by an earlier run. It is used again."
+        return 0
+    fi
+    if ! is_empty_dir "$NEW_HOME"; then
+        record_error "$NEW_HOME is not empty and was not completed by this script. Choose another directory, or remove it if it is left over from an interrupted run."
+        explain_unfinished_home "$oh"
+        return 1
+    fi
+    base=$(setup_dir_for_home "$oh")
+    check_space_for_new_home "$oh" "$base"
+}
+
+create_new_home() {
+    local oh=$1
+    local base image zip edition group rc name source_patches new_patches difference
+    local -a groups=()
+
+    [[ -e "$NEW_HOME/$HOME_MARKER" ]] && return 0
+    base=$(setup_dir_for_home "$oh")
+    image="$base/$STAGE_NAME/goldimage"
+    in_list "$base/$STAGE_NAME" ${STAGE_DIRS[@]+"${STAGE_DIRS[@]}"} || STAGE_DIRS+=("$base/$STAGE_NAME")
+
+    name=$(sids_for_home "$oh" | head -1)
+    edition="EE"
+    [[ "$(sql_value "$name" "$oh" "select banner from v\$version")" == *"Standard Edition"* ]] && edition="SE2"
+    for name in DBA:OSDBA OPER:OSOPER BKP:OSBACKUPDBA DGD:OSDGDBA KMT:OSKMDBA RAC:OSRACDBA; do
+        group=$(home_group "$oh" "${name%%:*}")
+        groups+=("oracle.install.db.${name#*:}_GROUP=$group")
+    done
+
+    setup_env "" "$oh"
+    log "Copying $oh into an image file. This takes a few minutes, the databases keep running..."
+    as_oracle rm -rf "$image"
+    as_oracle mkdir -p "$image" || return 1
+    IMAGE_DIR=$image
+    as_oracle env CV_ASSUME_DISTID="$(installer_distribution)" "$oh/runInstaller" -silent -createGoldImage -destinationLocation "$image" </dev/null
+    rc=$?
+    IMAGE_DIR=""
+    zip=$(find "$image" -maxdepth 1 -name '*.zip' | head -1)
+    if [[ $rc -ne 0 || -z "$zip" ]]; then
+        record_error "The image of $oh could not be created (exit code $rc)."
+        return 1
+    fi
+
+    log "Extracting the image into $NEW_HOME..."
+    if [[ ! -d "$NEW_HOME" ]]; then
+        rc=$(existing_parent "$NEW_HOME")
+        as_oracle mkdir -p "$NEW_HOME" 2>/dev/null || install -d -m 755 -o "$ORACLE_USER" -g "$(stat -c %G "$oh")" "$NEW_HOME"
+    fi
+    if ! as_oracle unzip -q -o "$zip" -d "$NEW_HOME"; then
+        record_error "Extracting the image into $NEW_HOME failed."
+        return 1
+    fi
+    as_oracle rm -rf "$image"
+
+    log "Installing the software in $NEW_HOME (edition $edition)..."
+    ( setup_env "" "$NEW_HOME"
+      as_oracle env CV_ASSUME_DISTID="$(installer_distribution)" "$NEW_HOME/runInstaller" -silent -ignorePrereqFailure -waitforcompletion \
+          oracle.install.option=INSTALL_DB_SWONLY \
+          UNIX_GROUP_NAME="$(stat -c %G "$oh")" \
+          ORACLE_HOME="$NEW_HOME" ORACLE_BASE="$ORACLE_BASE" \
+          oracle.install.db.InstallEdition="$edition" \
+          "${groups[@]}" \
+          oracle.install.db.rootconfig.executeRootScript=false </dev/null )
+    rc=$?
+    if [[ $rc -ne 0 && $rc -ne 6 ]]; then
+        record_error "runInstaller failed in $NEW_HOME (exit code $rc)."
+        return 1
+    fi
+    log "Running $NEW_HOME/root.sh..."
+    if ! "$NEW_HOME/root.sh" -silent </dev/null || [[ ! -u "$NEW_HOME/bin/oracle" ]]; then
+        record_error "$NEW_HOME/root.sh failed."
+        return 1
+    fi
+
+    source_patches=$(installed_patches "$oh")
+    new_patches=$(installed_patches "$NEW_HOME")
+    if [[ -z "$new_patches" || "$new_patches" != "$source_patches" ]]; then
+        record_error "$NEW_HOME does not have the same patches as $oh."
+        return 1
+    fi
+    difference=$(diff <(home_options "$oh") <(home_options "$NEW_HOME") | grep '^[<>]' | xargs)
+    if [[ -n "$difference" ]]; then
+        record_warning "The options linked into the two homes are different (< old, > new): $difference. Relink the option in $NEW_HOME if you need it."
+    fi
+    echo "$oh" | as_oracle tee "$NEW_HOME/$HOME_MARKER" >/dev/null
+    log "The new home is ready to be patched: $NEW_HOME"
+}
+
+prepare_new_home() {
+    local oh=$1
+
+    SETUP_DIR=$(setup_dir_for_home "$oh")
+    if ! create_new_home "$oh"; then
+        is_empty_dir "$NEW_HOME" || explain_unfinished_home "$oh"
+        return 1
+    fi
+    HOMES_TO_PATCH=()
+    title "Patching the new home: $NEW_HOME"
+    analyze_home "$NEW_HOME" || return 1
+    if [[ ${#HOMES_TO_PATCH[@]} -gt 0 ]]; then
+        apply_home "$NEW_HOME" || return 1
+    fi
+    HOMES_TO_PATCH=()
+    log "$NEW_HOME is patched and ready."
+}
+
+place_file() {
+    local source=$1
+    local target_dir=$2
+    local target="$target_dir/${source##*/}"
+
+    if [[ -e "$target" || -L "$target" ]]; then
+        diff -rq "$source" "$target" >/dev/null 2>&1 && return 0
+        mv "$target" "$target.bak_$MOVE_STAMP" || return 1
+    fi
+    cp -a "$source" "$target"
+}
+
+copy_home_files() {
+    local from=$1
+    local to=$2
+    local sid file unq
+
+    for sid in $(sids_for_home "$from"); do
+        unq=${DB_UNQ[$sid]:-$sid}
+        while IFS= read -r file; do
+            log "Copying dbs/${file##*/}"
+            place_file "$file" "$to/dbs" || return 1
+            [[ "${file##*/}" == init*.ora ]] && replace_home_in_file "$to/dbs/${file##*/}" "$from" "$to"
+        done < <(find "$from/dbs" -maxdepth 1 \( -name "spfile$sid.ora" -o -name "init$sid.ora" -o -name "orapw$sid" -o -name orapw -o -iname "dr1$unq.dat" -o -iname "dr2$unq.dat" \) | sort)
+    done
+    while IFS= read -r file; do
+        log "Copying network/admin/${file##*/}"
+        place_file "$file" "$to/network/admin" || return 1
+        file="$to/network/admin/${file##*/}"
+        if [[ -L "$file" ]]; then
+            mentions_home "$file" "$from" && record_warning "$file is a link and its target mentions $from. Correct it yourself."
+        elif [[ -f "$file" ]] && mentions_home "$file" "$from"; then
+            log "Replacing the old home path in $file"
+            replace_home_in_file "$file" "$from" "$to"
+        fi
+    done < <(find "$from/network/admin" -mindepth 1 -maxdepth 1 ! -name samples ! -name shrept.lst ! -name '*.bak_*' | sort)
+    return 0
+}
+
+edit_shared_tns_files() {
+    local from=$1
+    local to=$2
+    local dir=${HOME_TNS_ADMIN[$from]:-}
+    local file
+
+    [[ -n "$dir" && "$dir/" != "$from/"* ]] || return 0
+    for file in "$dir/listener.ora" "$dir/sqlnet.ora" "$dir/tnsnames.ora"; do
+        [[ -f "$file" ]] && mentions_home "$file" "$from" || continue
+        log "Replacing the old home path in $file (backup: $file.bak_$MOVE_STAMP)"
+        cp -a "$file" "$file.bak_$MOVE_STAMP" || return 1
+        MOVED_FILES+=("$file")
+        replace_home_in_file "$file" "$from" "$to"
+    done
+    return 0
+}
+
+move_oratab() {
+    local from=$1
+    local to=$2
+    local text
+
+    text=$(awk -F: -v OFS=: -v from="$from" -v to="$to" '{
+        home = $2
+        sub(/\/+$/, "", home)
+        if ($1 !~ /^[[:space:]]*#/ && home == from && toupper(substr($3, 1, 1)) == "Y") $2 = to
+        print
+    }' "$ORATAB") || return 1
+    [[ -n "$text" ]] || return 1
+    log "Changing $ORATAB from $from to $to"
+    printf '%s\n' "$text" >"$ORATAB"
+}
+
+use_home() {
+    local from=$1
+    local to=$2
+    local i
+
+    HOME_LISTENERS[$to]=${HOME_LISTENERS[$from]:-}
+    HOME_TNS_ADMIN[$to]=${HOME_TNS_ADMIN[$from]:-}
+    [[ "${HOME_TNS_ADMIN[$to]}/" == "$from/"* ]] && HOME_TNS_ADMIN[$to]="$to${HOME_TNS_ADMIN[$from]#"$from"}"
+    for i in "${!UNIQUE_HOMES[@]}"; do
+        [[ "${UNIQUE_HOMES[$i]}" == "$from" ]] && UNIQUE_HOMES[$i]=$to
+    done
+    if [[ "$CONTROL" == "sqlplus" ]]; then
+        STOPPED_HOME=$to
+    fi
+}
+
+managed_parts_running() {
+    local oh=$1
+    local sid name
+    local running=1
+
+    for sid in $(sids_for_home "$oh"); do
+        if pgrep -f "^ora_pmon_${sid}\$" >/dev/null 2>&1; then
+            record_error "[$sid] The instance is still running."
+            running=0
+        fi
+    done
+    for name in ${HOME_LISTENERS[$oh]:-}; do
+        if listener_is_running "$oh" "$name"; then
+            record_error "[$oh] Listener $name is still running."
+            running=0
+        fi
+    done
+    return $running
+}
+
+started_as_before() {
+    local oh=$1
+    local sid status name
+    local result=0
+
+    for sid in $(sids_for_home "$oh"); do
+        status=$(get_db_status "$sid" "$oh")
+        if [[ "$status" != "OPEN" && "$status" != "${DB_WAS[$sid]:-}" ]]; then
+            record_error "[$sid] The database was ${DB_WAS[$sid]:-unknown} before and is $status on $oh."
+            result=1
+        fi
+    done
+    for name in ${HOME_LISTENERS[$oh]:-}; do
+        if ! listener_is_running "$oh" "$name"; then
+            record_error "Listener $name does not run from $oh."
+            result=1
+        fi
+    done
+    return $result
+}
+
+start_moved_home() {
+    local oh=$1
+
+    if [[ "$CONTROL" == "systemd" ]]; then
+        start_service_and_databases
+    else
+        start_home "$oh"
+    fi
+    started_as_before "$oh"
+}
+
+stop_failed_home() {
+    local oh=$1
+    local sid name
+
+    if [[ "$CONTROL" == "systemd" ]]; then
+        SERVICE_STOPPED="yes"
+        service_ctl stop
+    fi
+    setup_env "" "$oh"
+    for name in ${HOME_LISTENERS[$oh]:-}; do
+        listener_is_running "$oh" "$name" && as_oracle lsnrctl stop "$name"
+    done
+    for sid in $(sids_for_home "$oh"); do
+        [[ "$(get_db_status "$sid" "$oh")" == "DOWN" ]] && ! pgrep -f "^ora_pmon_${sid}\$" >/dev/null 2>&1 && continue
+        sql_exec "$sid" "$oh" "shutdown immediate"
+        pgrep -f "^ora_pmon_${sid}\$" >/dev/null 2>&1 && sql_exec "$sid" "$oh" "shutdown abort"
+    done
+}
+
+return_to_old_home() {
+    local from=$1
+    local to=$2
+    local file
+
+    title "Going back to $from"
+    stop_failed_home "$to"
+    for file in ${MOVED_FILES[@]+"${MOVED_FILES[@]}"}; do
+        cp -a "$file.bak_$MOVE_STAMP" "$file"
+    done
+    move_oratab "$to" "$from"
+    use_home "$to" "$from"
+    if start_moved_home "$from"; then
+        record_error "The databases did not start from $to. They run from $from again, nothing in them was changed."
+    else
+        record_error "The databases could not be started from $from either. Start them yourself."
+    fi
+    STOPPED_HOME=""
+}
+
+move_databases() {
+    local from=$1
+    local to=$2
+    local sid
+
+    title "Stopping the databases of $from"
+    MOVE_STAMP=$(date +%Y%m%d_%H%M%S)
+    MOVED_FILES=()
+    detect_home_env "$from"
+    if [[ "$CONTROL" == "systemd" ]]; then
+        for sid in $(sids_for_home "$from"); do
+            capture_db_state "$sid" "$from"
+        done
+        SERVICE_STOPPED="yes"
+        service_ctl stop
+        sleep 5
+    else
+        STOPPED_HOME=$from
+        stop_home "$from"
+    fi
+
+    if managed_parts_running "$from" || ! copy_home_files "$from" "$to" || ! edit_shared_tns_files "$from" "$to" || ! move_oratab "$from" "$to"; then
+        record_error "The databases were not moved. Starting them from $from again."
+        for sid in ${MOVED_FILES[@]+"${MOVED_FILES[@]}"}; do
+            cp -a "$sid.bak_$MOVE_STAMP" "$sid"
+        done
+        start_moved_home "$from"
+        STOPPED_HOME=""
+        return 1
+    fi
+
+    use_home "$from" "$to"
+    title "Starting the databases from $to"
+    if ! start_moved_home "$to"; then
+        return_to_old_home "$from" "$to"
+        return 1
+    fi
+    STOPPED_HOME=""
+    RESTARTED_HOMES+=("$to")
+    MOVED_FROM=$from
+    log "The databases run from $to."
+}
+
+fix_directories() {
+    local sid=$1
+    local oh=$2
+    local from=$3
+    local query name output left containers="-"
+
+    [[ "$(get_db_role "$sid" "$oh")" == "PRIMARY" ]] || return 0
+    query="from cdb_directories where instr(directory_path||'/', '$from/') > 0"
+    [[ "$(sql_value "$sid" "$oh" "select count(*) $query")" == "0" ]] && return 0
+
+    if [[ -f "$oh/rdbms/admin/utlfixdirs.sql" ]]; then
+        log "[$sid] Correcting the Oracle directory objects that point to the old home (utlfixdirs.sql)..."
+        [[ "$(sql_value "$sid" "$oh" "select cdb from v\$database")" == "YES" ]] && containers=$(open_containers "$sid" "$oh")
+        for name in $containers; do
+            output=$(as_oracle sqlplus -S -L / as sysdba 2>&1 <<EOF
+whenever sqlerror exit failure
+$([[ "$name" != "-" ]] && echo "alter session set container=\"$name\";")
+@?/rdbms/admin/utlfixdirs.sql
+exit;
+EOF
+)
+            [[ $? -eq 0 ]] || echo "$output"
+        done
+    fi
+    left=$(sql_value "$sid" "$oh" "select distinct con_id||':'||directory_name $query order by 1")
+    [[ -n "$left" ]] && record_warning "[$sid] These directory objects still point to $from (container:name): $left"
+    return 0
+}
+
+finish_move() {
+    local oh sid file
+
+    for oh in "${UNIQUE_HOMES[@]}"; do
+        for sid in $(sids_for_home "$oh"); do
+            fix_directories "$sid" "$oh" "$MOVED_FROM"
+        done
+    done
+    while IFS= read -r file; do
+        record_warning "$file still mentions $MOVED_FROM. Correct it yourself."
+    done < <(files_with_old_home "$MOVED_FROM")
+}
+
+patch_out_of_place() {
+    local oh=${HOMES_TO_PATCH[0]}
+
+    title "STEP 2: Creating and patching $NEW_HOME. The databases keep running."
+    SKIP_SQL="yes"
+    if ! prepare_new_home "$oh"; then
+        record_error "The new home is not ready. The databases were not stopped, they still run from $oh."
+        return 1
+    fi
+    if [[ "$PREPARE_ONLY" == "yes" ]]; then
+        log "Only the new home was prepared. Run the same command without --prepare to move the databases."
+        return 0
+    fi
+    move_databases "$oh" "$NEW_HOME" || return 1
+    PATCHED_HOMES+=("$NEW_HOME")
+    SKIP_SQL="no"
+}
+
+switch_back() {
+    local oh=${UNIQUE_HOMES[0]}
+    local installed id description
+
+    title "STEP 1: Checking $oh and $SWITCH_BACK_HOME"
+    SKIP_SQL="yes"
+    detect_home_env "$oh"
+    check_source_home "$oh" "$SWITCH_BACK_HOME" || return 1
+    if [[ ! -u "$SWITCH_BACK_HOME/bin/oracle" ]] || ! installed=$(installed_patches "$SWITCH_BACK_HOME"); then
+        record_error "$SWITCH_BACK_HOME is not a working Oracle home."
+        return 1
+    fi
+    while IFS=';' read -r id description; do
+        [[ -n "$id" ]] && log "In $SWITCH_BACK_HOME: $(classify_description "$description") $id - $description"
+    done <<<"$installed"
+    if [[ "$ANALYZE_ONLY" == "yes" ]]; then
+        title "STEP 2: Skipped (analyze only). Would move: $(sids_for_home "$oh" | xargs) to $SWITCH_BACK_HOME"
+        return 0
+    fi
+    title "STEP 2: Moving the databases to $SWITCH_BACK_HOME"
+    move_databases "$oh" "$SWITCH_BACK_HOME" || return 1
+    PATCHED_HOMES+=("$SWITCH_BACK_HOME")
+    SKIP_SQL="no"
+}
+
 datapatch_needed() {
     local oh=$1
     local output queue pending
@@ -1867,6 +2453,7 @@ print_summary() {
         log "Homes to patch    : ${HOMES_TO_PATCH[*]:-none}"
     else
         log "Patched homes     : ${PATCHED_HOMES[*]:-none}"
+        [[ -n "$MOVED_FROM" ]] && log "Databases moved   : from $MOVED_FROM (kept, not deleted)"
         if [[ "$CONTROL" == "systemd" ]]; then
             log "Service restarted : $SERVICE_RESTARTED"
         else
@@ -1907,7 +2494,11 @@ on_exit() {
             start_service_and_databases
         fi
     fi
+    if [[ -n "$IMAGE_DIR" ]]; then
+        pkill -u "$ORACLE_USER" -f -- "$IMAGE_DIR"
+    fi
     if [[ -n "$CONTROL" && "$SUMMARY_DONE" == "no" ]]; then
+        [[ "$rc" -eq 130 && ${#ERRORS[@]} -eq 0 ]] && record_error "The script was interrupted before it finished."
         print_summary
     fi
     if [[ -n "$TEE_PID" ]]; then
@@ -1938,6 +2529,7 @@ parse_arguments() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --analyze) ANALYZE_ONLY="yes"; shift; continue ;;
+            --prepare) PREPARE_ONLY="yes"; shift; continue ;;
             --help|-h) usage; exit 0 ;;
         esac
         [[ $# -ge 2 ]] || fail_start "Unknown option or missing value: $1 (see --help)"
@@ -1950,6 +2542,8 @@ parse_arguments() {
             --ojvm) OJVM_PATCH_ID=$2 ;;
             --oneoff) ONEOFF_PATCH_IDS=$2 ;;
             --rollback) ROLLBACK_PATCH_IDS=$2 ;;
+            --new-home) NEW_HOME=${2%/} ;;
+            --switch-back) SWITCH_BACK_HOME=${2%/} ;;
             *) fail_start "Unknown option: $1 (see --help)" ;;
         esac
         shift 2
@@ -1973,6 +2567,16 @@ check_settings() {
     [[ "$ROLLBACK_PATCH_IDS" =~ ^(|[0-9]+(,[0-9]+)*)$ ]] || fail_start "ROLLBACK_PATCH_IDS must be patch numbers separated by commas."
     [[ "$START_AFTER_FAILED_PATCH" =~ ^(if_intact|always)$ ]] || fail_start "START_AFTER_FAILED_PATCH must be if_intact or always."
     [[ "$STANDBY_OPEN_MODE" =~ ^(previous|read_only|mount)$ ]] || fail_start "STANDBY_OPEN_MODE must be previous, read_only or mount."
+
+    if [[ -n "$NEW_HOME$SWITCH_BACK_HOME" ]]; then
+        [[ "$(id -u)" -eq 0 ]] || fail_start "--new-home and --switch-back need root."
+        [[ "$NEW_HOME$SWITCH_BACK_HOME" =~ ^/[A-Za-z0-9._/-]+$ ]] || fail_start "The home must be a full path with letters, digits and . _ / - only."
+        [[ -z "$NEW_HOME" || -z "$SWITCH_BACK_HOME" ]] || fail_start "--new-home and --switch-back cannot be used together."
+        for command in ar df du find; do
+            command -v "$command" >/dev/null || fail_start "Command '$command' is not installed."
+        done
+    fi
+    [[ "$PREPARE_ONLY" == "no" || -n "$NEW_HOME" ]] || fail_start "--prepare needs --new-home."
 
     case "$CONTROL_METHOD" in
         auto)
@@ -2005,6 +2609,14 @@ start_logging() {
     touch "$LOG_FILE" || fail_start "Log file $LOG_FILE cannot be written."
     exec > >(trap '' HUP INT TERM; exec tee -a "$LOG_FILE" 9<&-) 2>&1
     TEE_PID=$!
+}
+
+remove_stage_dirs() {
+    local dir
+    for dir in ${STAGE_DIRS[@]+"${STAGE_DIRS[@]}"}; do
+        log "Removing extracted patch files: $dir"
+        as_oracle rm -rf "$dir"
+    done
 }
 
 main() {
@@ -2041,16 +2653,45 @@ main() {
         exit 0
     fi
 
-    for oh in "${UNIQUE_HOMES[@]}"; do
-        title "STEP 1: Analysing $oh (databases: $(sids_for_home "$oh" | xargs))"
-        detect_home_env "$oh"
-        analyze_home "$oh"
-    done
+    if [[ -n "$NEW_HOME$SWITCH_BACK_HOME" && ${#UNIQUE_HOMES[@]} -gt 1 ]]; then
+        record_error "There are several homes in $ORATAB. Choose one with --home: ${UNIQUE_HOMES[*]}"
+        print_summary
+        exit 1
+    fi
+    if [[ "${UNIQUE_HOMES[0]}" == "$NEW_HOME$SWITCH_BACK_HOME" ]]; then
+        record_error "The databases already use $NEW_HOME$SWITCH_BACK_HOME."
+        print_summary
+        exit 1
+    fi
 
-    if [[ ${#HOMES_TO_PATCH[@]} -eq 0 ]]; then
+    if [[ -n "$SWITCH_BACK_HOME" ]]; then
+        switch_back
+    else
+        for oh in "${UNIQUE_HOMES[@]}"; do
+            title "STEP 1: Analysing $oh (databases: $(sids_for_home "$oh" | xargs))"
+            detect_home_env "$oh"
+            if [[ -n "$NEW_HOME" ]] && ! check_source_home "$oh" "$NEW_HOME"; then
+                SKIP_SQL="yes"
+                continue
+            fi
+            analyze_home "$oh"
+        done
+    fi
+    if [[ -n "$NEW_HOME" && ${#HOMES_TO_PATCH[@]} -gt 0 ]] && ! check_new_home "${HOMES_TO_PATCH[0]}"; then
+        HOMES_TO_PATCH=()
+        SKIP_SQL="yes"
+    fi
+
+    if [[ -n "$SWITCH_BACK_HOME" ]]; then
+        :
+    elif [[ ${#HOMES_TO_PATCH[@]} -eq 0 ]]; then
         title "STEP 2: No home will be patched. Nothing is stopped."
     elif [[ "$ANALYZE_ONLY" == "yes" ]]; then
-        title "STEP 2: Skipped (analyze only). Would patch: ${HOMES_TO_PATCH[*]}"
+        title "STEP 2: Skipped (analyze only). Would $([[ -n "$NEW_HOME" ]] && echo "copy ${HOMES_TO_PATCH[*]} to $NEW_HOME and patch the copy" || echo "patch: ${HOMES_TO_PATCH[*]}")"
+    elif [[ -n "$NEW_HOME" ]]; then
+        if patch_out_of_place; then
+            remove_stage_dirs
+        fi
     else
         title "STEP 2: Binary patching: ${HOMES_TO_PATCH[*]}"
         if [[ "$CONTROL" == "systemd" ]]; then
@@ -2059,14 +2700,15 @@ main() {
             patch_with_sqlplus
         fi
         if [[ ${#PATCHED_HOMES[@]} -eq ${#HOMES_TO_PATCH[@]} ]]; then
-            for oh in ${STAGE_DIRS[@]+"${STAGE_DIRS[@]}"}; do
-                log "Removing extracted patch files: $oh"
-                as_oracle rm -rf "$oh"
-            done
+            remove_stage_dirs
         fi
     fi
 
     for oh in "${UNIQUE_HOMES[@]}"; do
+        if [[ "$SKIP_SQL" == "yes" ]]; then
+            title "STEP 3: Skipped, nothing changes inside the databases."
+            break
+        fi
         title "STEP 3: SQL changes for the databases of $oh"
         if in_list "$oh" ${FAILED_HOMES[@]+"${FAILED_HOMES[@]}"} && ! in_list "$oh" ${PARTIAL_HOMES[@]+"${PARTIAL_HOMES[@]}"}; then
             log "Skipped, because opatch failed for this home. Fix the problem and run the script again."
@@ -2079,6 +2721,7 @@ main() {
         done
     done
 
+    [[ -n "$MOVED_FROM" ]] && finish_move
     print_summary
     [[ ${#ERRORS[@]} -eq 0 ]] || exit 1
     exit 0
