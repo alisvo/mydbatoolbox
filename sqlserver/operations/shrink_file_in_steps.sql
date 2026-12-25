@@ -40,7 +40,7 @@ BEGIN
     SET @step  += 1;
     SET @before = @current;
     SET @target = CASE WHEN @current - @StepMB < @FinalMB THEN @FinalMB ELSE @current - @StepMB END;
-    SET @sql    = N'DBCC SHRINKFILE (' + QUOTENAME(@FileName, '''') + N', ' + CAST(@target AS nvarchar(20)) + N')'
+    SET @sql    = N'DBCC SHRINKFILE (N' + QUOTENAME(@FileName, '''') + N', ' + CAST(@target AS nvarchar(20)) + N')'
                 + CASE WHEN @lowPrio = 1 THEN N' WITH WAIT_AT_LOW_PRIORITY (ABORT_AFTER_WAIT = SELF), NO_INFOMSGS'
                        ELSE N' WITH NO_INFOMSGS' END + N';';
     SET @start  = SYSDATETIME();

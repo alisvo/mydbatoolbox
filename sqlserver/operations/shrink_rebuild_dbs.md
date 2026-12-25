@@ -69,7 +69,7 @@ CHECKPOINT;
 DBCC SHRINKFILE (N'<LOG_FILE>', 1024);  -- hedef MB
 ```
 
-Belirli bir boyutun altına inmiyorsa → bkz. [Bölüm 7](#7-log-dosyası-küçülmüyorsa-vlf-sorunu).
+Recovery model **FULL** ise önce log yedeği alın; `CHECKPOINT` tek başına log'u boşaltmaz. Belirli bir boyutun altına inmiyorsa → bkz. [Bölüm 7](#7-log-dosyası-küçülmüyorsa-vlf-sorunu).
 
 ---
 
@@ -95,6 +95,21 @@ Pay şu nedenlerle gerekli:
 
 - Index bakımı sırasında ek alan ihtiyacı
 - Uygulamanın doğal büyümesi (aksi halde dosya hemen tekrar büyür)
+
+**Rebuild için yeterli mi?** Rebuild, index'in yeni kopyasını eskisini silmeden yazar. Yani dosyada en büyük index kadar boş yer olmalıdır. Yoksa az önce küçülttüğünüz dosya yeniden büyür. Testte veritabanının neredeyse tamamı tek bir tabloydu; %30 pay yetmedi ve 893 MB'a küçültülen dosya rebuild sırasında 957 MB'a çıktı.
+
+En büyük index'leri şöyle bulun:
+
+```sql
+USE <DB_NAME>;
+SELECT TOP (5) OBJECT_NAME(ps.object_id) AS TableName, i.name AS IndexName, ps.partition_number,
+       ps.used_page_count / 128 AS UsedMB
+FROM sys.dm_db_partition_stats ps
+JOIN sys.indexes i ON i.object_id = ps.object_id AND i.index_id = ps.index_id
+ORDER BY ps.used_page_count DESC;
+```
+
+En büyüğü `UsedMB`'nin %30'undan fazlaysa hedefi şöyle hesaplayın: `UsedMB + en büyük index + %10`. Standard edition'da script yalnızca REORGANIZE yapar; bu ek yere gerek yoktur.
 
 ### 3.3 Kademeli shrink (mesai dışı)
 
@@ -183,9 +198,12 @@ Script: [index_maintenance_after_shrink.sql](index_maintenance_after_shrink.sql)
 - Büyükten küçüğe işler (en ağır iş başta biter, ilerleme net görünür).
 - Her index ayrı TRY/CATCH; biri hata verirse diğerleri devam eder.
 - Online rebuild başlarken kilit için 1 dakikadan fazla beklerse kendini iptal eder (`WAIT_AT_LOW_PRIORITY`).
+- Bu 1 dakikalık sınır rebuild'in **ortasını** kapsamaz. Uzun süre açık kalan bir transaction bir satırı kilitli tutuyorsa rebuild onu bekler. Testte 105 saniye bekledi, vazgeçmedi ve transaction bitince tamamlandı. Bu sırada diğer oturumlar beklemedi.
+- Partition'lı index'lerde her partition ayrı değerlendirilir ve yalnızca dağınık olan partition işlenir.
+- `text`, `ntext` veya `image` kolonu içeren index online rebuild edilemez; script bunun yerine REORGANIZE yapar.
 - `RESUMABLE` desteklenmeyen index'ler (key'inde computed veya `rowversion` kolon olanlar) resumable olmadan online rebuild edilir. Başka bir resumable kısıtına takılan index'te de aynı şekilde tekrar denenir.
-- Enterprise'ta `ALLOW_PAGE_LOCKS = OFF` olan index'ler REORGANIZE edilemediği için eşikten bağımsız online rebuild edilir; Standard'da atlanır.
-- Sonunda yalnızca REORGANIZE edilen index'lerin istatistikleri güncellenir (REORGANIZE istatistik güncellemez, REBUILD günceller). Eski sürümdeki `sp_updatestats` bütün veritabanını dolaşıyordu.
+- Enterprise'ta `ALLOW_PAGE_LOCKS = OFF` olan index'ler REORGANIZE edilemediği için eşikten bağımsız online rebuild edilir; Standard'da atlanır. Bu index'lerde `MAXDOP` her zaman 1'dir: testte paralel rebuild'den sonra index hâlâ %33–55 dağınıktı, `MAXDOP = 1` ile %0 oldu.
+- Sonunda REORGANIZE edilen index'lerin ve tek partition'ı rebuild edilen index'lerin istatistikleri güncellenir. Bütün index'in REBUILD'i istatistiği zaten günceller, bu ikisi güncellemez. Eski sürümdeki `sp_updatestats` bütün veritabanını dolaşıyordu.
 
 ### Script çıktısını okumak
 
@@ -193,9 +211,11 @@ Script: [index_maintenance_after_shrink.sql](index_maintenance_after_shrink.sql)
 |---|---|
 | `(n/toplam) REBUILD OK` / `REORGANIZE OK` | Başarılı |
 | `REBUILD (not resumable) OK` | Resumable desteklenmediği için normal online rebuild yapıldı |
+| `REORGANIZE (online rebuild not possible) OK` | Index'te `text`, `ntext` veya `image` kolonu var; online rebuild yerine REORGANIZE yapıldı |
+| `... partition 3` | Partition'lı index'in yalnızca o partition'ı işlendi |
 | `SKIPPED (ALLOW_PAGE_LOCKS = OFF ...)` | Standard edition: REORGANIZE yapılamaz, online rebuild de yok (bazı uygulamalarda normal) |
 | `ERROR` | İncelenmeli; hata mesajı satırın sonunda. Tek başına tekrar çalıştırılabilir |
-| `statistics OK` | REORGANIZE edilen index'in istatistiği güncellendi |
+| `statistics OK` | REORGANIZE edilen ya da tek partition'ı rebuild edilen index'in istatistiği güncellendi |
 | `Done.` | Tamamlandı |
 
 Mesajlar `[1/5]` yerine `(1/5)` ile başlar: `sqlcmd` (ve Agent job çıktısı) mesajın başındaki köşeli parantezleri ODBC öneki sanıp siler.
@@ -252,13 +272,24 @@ FROM sys.dm_db_log_info(DB_ID('<DB_NAME>'))
 ORDER BY vlf_begin_offset;
 ```
 
-Sonlarda `vlf_active = 1` varsa: aktif kısım ilerleyip dosya başına dönene kadar birkaç dakika arayla tekrarlayın:
+Sonlarda `vlf_active = 1` varsa aktif kısmın ilerleyip dosya başına dönmesi gerekir. Bunu neyin sağladığı recovery modele bağlıdır.
+
+**SIMPLE:** birkaç dakika arayla tekrarlayın:
 
 ```sql
 USE <DB_NAME>;
 CHECKPOINT;
 DBCC SHRINKFILE (N'<LOG_FILE>', 1024);
 ```
+
+**FULL veya BULK_LOGGED:** log'u yalnızca **log yedeği** boşaltır. Bu durumda `log_reuse_wait_desc` = `LOG_BACKUP` görürsünüz. Normal log yedeği job'ınızı çalıştırın, ardından `SHRINKFILE`'ı tekrarlayın; gerekirse ikisini bir kez daha yapın. Testte 328 MB'lık log dosyası, 64 MB hedefle:
+
+| Yapılan | Sonuç |
+|---|---|
+| 3 kez `CHECKPOINT` + `SHRINKFILE` | 296 MB |
+| 2 kez log yedeği + `SHRINKFILE` | 72 MB |
+
+> Log yedeğini elle alıyorsanız dosyayı saklayın. O da yedek zincirinin parçasıdır; silinirse sonraki log yedekleriyle geri dönülemez.
 
 Hâlâ inmiyorsa uzun süre açık kalan transaction'ı kontrol edin:
 

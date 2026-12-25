@@ -31,7 +31,7 @@ SET NOCOUNT ON;
 
 DECLARE @SchemaName SYSNAME = @pSchemaName;
 DECLARE @TableName  SYSNAME = @pTableName;
-DECLARE @FragmentationMode NVARCHAR(20) = UPPER(@pFragmentationMode);
+DECLARE @FragmentationMode NVARCHAR(20) = UPPER(@pFragmentationMode COLLATE Latin1_General_100_CI_AS);
 DECLARE @MinPageCountForFragmentation INT = @pMinPageCountForFragmentation;
 DECLARE @ReorganizeFragmentationPercent DECIMAL(5,2) = @pReorganizeFragmentationPercent;
 DECLARE @RebuildFragmentationPercent DECIMAL(5,2) = @pRebuildFragmentationPercent;
@@ -470,6 +470,7 @@ PRINT ''=== 13. ROWSTORE FRAGMENTATION / PHYSICAL STATS + GENERATED MAINTENANCE 
         i.name AS IndexNameRaw,
         i.type AS IndexTypeId,
         i.type_desc AS IndexType,
+        i.allow_page_locks AS AllowPageLocks,
         p.data_compression_desc AS DataCompression,
         pi.PartitionCount,
         CONVERT(DECIMAL(9, 2), 100.0 * ips.forwarded_record_count / NULLIF(ips.record_count, 0)) AS ForwardedRecordPercent
@@ -489,7 +490,9 @@ PRINT ''=== 13. ROWSTORE FRAGMENTATION / PHYSICAL STATS + GENERATED MAINTENANCE 
           AND p2.index_id = ips.index_id
     ) AS pi
     WHERE ips.index_level = 0
-)
+),
+evaluated AS
+(
 SELECT
     ph.index_id,
     COALESCE(ph.IndexNameRaw, CASE WHEN ph.index_id = 0 THEN N''[HEAP]'' ELSE N''[UNNAMED]'' END) AS IndexName,
@@ -515,7 +518,10 @@ SELECT
         WHEN ph.IndexTypeId IN (5, 6) THEN N''COLUMNSTORE_SEE_SECTION_14''
         WHEN ph.index_id = 0 AND COALESCE(ph.ForwardedRecordPercent, 0) >= 10 THEN N''HEAP_CONSIDER_REBUILD_OR_CLUSTERED_INDEX''
         WHEN ph.index_id = 0 AND ph.avg_fragmentation_in_percent >= @RebuildFragmentationPercent THEN N''HEAP_CONSIDER_REBUILD_OR_CLUSTERED_INDEX''
+        WHEN ph.index_id = 0 AND @FragmentationMode = N''LIMITED'' THEN N''HEAP_FORWARDED_RECORDS_NOT_CHECKED''
+        WHEN ph.index_id = 0 THEN N''OK''
         WHEN ph.avg_fragmentation_in_percent < @ReorganizeFragmentationPercent THEN N''OK''
+        WHEN ph.avg_fragmentation_in_percent < @RebuildFragmentationPercent AND ph.AllowPageLocks = 0 THEN N''CANNOT_REORGANIZE_PAGE_LOCKS_OFF''
         WHEN ph.avg_fragmentation_in_percent < @RebuildFragmentationPercent THEN N''CONSIDER_REORGANIZE''
         ELSE N''CONSIDER_REBUILD''
     END AS MaintenanceHint,
@@ -525,7 +531,11 @@ SELECT
         WHEN ph.IndexTypeId IN (5, 6) THEN NULL
         WHEN ph.index_id = 0
              AND (COALESCE(ph.ForwardedRecordPercent, 0) >= 10 OR ph.avg_fragmentation_in_percent >= @RebuildFragmentationPercent)
-            THEN N''ALTER TABLE '' + @FullName + N'' REBUILD;''
+            THEN N''ALTER TABLE '' + @FullName + N'' REBUILD''
+               + CASE WHEN @GeneratePartitionLevelCommands = 1 AND ph.PartitionCount > 1
+                      THEN N'' PARTITION = '' + CONVERT(NVARCHAR(20), ph.partition_number)
+                      ELSE N'''' END
+               + N'';''
         WHEN ph.IndexNameRaw IS NULL THEN NULL
         WHEN ph.avg_fragmentation_in_percent >= @RebuildFragmentationPercent
             THEN N''ALTER INDEX '' + QUOTENAME(ph.IndexNameRaw) + N'' ON '' + @FullName
@@ -536,8 +546,9 @@ SELECT
                + N'' WITH (''
                + CASE WHEN @UseOnlineRebuild = 1 THEN N''ONLINE = ON'' ELSE N''ONLINE = OFF'' END
                + CASE WHEN @UseSortInTempdb = 1 THEN N'', SORT_IN_TEMPDB = ON'' ELSE N'''' END
+               + CASE WHEN @UseOnlineRebuild = 1 AND ph.AllowPageLocks = 0 THEN N'', MAXDOP = 1'' ELSE N'''' END
                + N'');''
-        WHEN ph.avg_fragmentation_in_percent >= @ReorganizeFragmentationPercent
+        WHEN ph.avg_fragmentation_in_percent >= @ReorganizeFragmentationPercent AND ph.AllowPageLocks = 1
             THEN N''ALTER INDEX '' + QUOTENAME(ph.IndexNameRaw) + N'' ON '' + @FullName
                + N'' REORGANIZE''
                + CASE WHEN @GeneratePartitionLevelCommands = 1 AND ph.PartitionCount > 1
@@ -551,10 +562,13 @@ SELECT
         WHEN ph.alloc_unit_type_desc <> N''IN_ROW_DATA'' THEN N''Fragmentation is evaluated on IN_ROW_DATA only. LOB and row-overflow pages are compacted by REORGANIZE WITH (LOB_COMPACTION = ON) or by REBUILD.''
         WHEN ph.page_count < @MinPageCountForFragmentation THEN N''No command generated: below minimum page-count threshold.''
         WHEN ph.IndexTypeId IN (5, 6) THEN N''Columnstore command is handled in section 14.''
+        WHEN ph.index_id = 0 AND @FragmentationMode = N''LIMITED'' AND ph.avg_fragmentation_in_percent < @RebuildFragmentationPercent THEN N''LIMITED mode does not count forwarded records. Set @FragmentationMode to SAMPLED to check them.''
+        WHEN ph.index_id = 0 AND COALESCE(ph.ForwardedRecordPercent, 0) < 10 AND ph.avg_fragmentation_in_percent < @RebuildFragmentationPercent THEN N''No command generated: few forwarded records and low fragmentation.''
         WHEN ph.index_id = 0 THEN N''Heap command generated without ONLINE option; consider whether a clustered index is a better long-term fix for forwarded records.''
         WHEN ph.avg_fragmentation_in_percent >= @RebuildFragmentationPercent AND @OnlineFallback = 1 THEN N''Generated REBUILD uses ONLINE = OFF: this edition does not support online index operations, so the index is locked while it is rebuilt.''
         WHEN ph.avg_fragmentation_in_percent >= @RebuildFragmentationPercent AND @UseOnlineRebuild = 0 THEN N''Generated REBUILD uses ONLINE = OFF (@UseOnlineRebuild = 0): the index is locked while it is rebuilt.''
         WHEN ph.avg_fragmentation_in_percent >= @RebuildFragmentationPercent THEN N''Generated REBUILD command uses ONLINE = ON by default. It can still briefly block at start/end and can fail for unsupported index types; remove ONLINE = ON if needed.''
+        WHEN ph.avg_fragmentation_in_percent >= @ReorganizeFragmentationPercent AND ph.AllowPageLocks = 0 THEN N''No command generated: REORGANIZE needs page locks and this index has ALLOW_PAGE_LOCKS = OFF. Only a REBUILD can defragment it.''
         WHEN ph.avg_fragmentation_in_percent >= @ReorganizeFragmentationPercent THEN N''Generated REORGANIZE command is online by nature and single-threaded; no ONLINE = ON option exists for REORGANIZE.''
         ELSE N''No command generated: fragmentation below reorganize threshold.''
     END AS CommandNote,
@@ -563,10 +577,47 @@ SELECT
     @ReorganizeFragmentationPercent AS ReorganizeThresholdPercent,
     @RebuildFragmentationPercent AS RebuildThresholdPercent
 FROM phys AS ph
+),
+ranked AS
+(
+    SELECT
+        e.*,
+        ROW_NUMBER() OVER (PARTITION BY e.index_id, e.RecommendedCommand ORDER BY e.partition_number) AS CommandRank
+    FROM evaluated AS e
+)
+SELECT
+    r.index_id,
+    r.IndexName,
+    r.IndexType,
+    r.partition_number,
+    r.PartitionCount,
+    r.DataCompression,
+    r.AllocationUnitType,
+    r.index_depth,
+    r.avg_fragmentation_in_percent,
+    r.fragment_count,
+    r.avg_fragment_size_in_pages,
+    r.page_count,
+    r.SizeMB,
+    r.avg_page_space_used_in_percent,
+    r.record_count,
+    r.ghost_record_count,
+    r.forwarded_record_count,
+    r.ForwardedRecordPercent,
+    r.MaintenanceHint,
+    CASE WHEN r.CommandRank = 1 THEN r.RecommendedCommand END AS RecommendedCommand,
+    CASE WHEN r.RecommendedCommand IS NOT NULL AND r.CommandRank > 1
+         THEN N''Covered by the same command on another partition of this index.''
+         ELSE r.CommandNote END AS CommandNote,
+    r.ScanMode,
+    r.HintMinPageCount,
+    r.ReorganizeThresholdPercent,
+    r.RebuildThresholdPercent
+FROM ranked AS r
 ORDER BY
-    CASE WHEN ph.index_id IN (0, 1) THEN 0 ELSE 1 END,
-    ph.page_count DESC,
-    ph.avg_fragmentation_in_percent DESC;
+    CASE WHEN r.index_id IN (0, 1) THEN 0 ELSE 1 END,
+    r.page_count DESC,
+    r.avg_fragmentation_in_percent DESC;
 
 PRINT ''=== 14. COLUMNSTORE ROW GROUP HEALTH + GENERATED MAINTENANCE COMMANDS, IF ANY ==='';
 
@@ -582,6 +633,7 @@ SELECT
     x.DeletedRowsPercent,
     x.SizeMB,
     CASE
+        WHEN x.state_desc = N''TOMBSTONE'' THEN N''TOMBSTONE_WAITING_FOR_CLEANUP''
         WHEN x.total_rows = 0 THEN N''EMPTY_ROWGROUP''
         WHEN x.Qualifies = 1 THEN N''CONSIDER_COLUMNSTORE_REORGANIZE''
         ELSE N''OK''
@@ -596,6 +648,7 @@ SELECT
         ELSE NULL
     END AS RecommendedCommand,
     CASE
+        WHEN x.state_desc = N''TOMBSTONE'' THEN N''No command generated: already replaced by a new rowgroup, SQL Server removes it in the background.''
         WHEN x.total_rows = 0 THEN N''No command generated: empty rowgroup.''
         WHEN x.Qualifies = 1 AND x.QualifyingRank = 1 THEN N''Columnstore REORGANIZE can help clean up deleted rows / rowgroups. One command per index partition. Review before running on very large tables.''
         WHEN x.Qualifies = 1 THEN N''Covered by the command on the first qualifying rowgroup of this partition.''
@@ -624,7 +677,7 @@ FROM
        AND i.index_id = rg.index_id
     CROSS APPLY
     (
-        SELECT CASE WHEN rg.total_rows > 0
+        SELECT CASE WHEN rg.state_desc = N''COMPRESSED'' AND rg.total_rows > 0
                      AND 100.0 * rg.deleted_rows / NULLIF(rg.total_rows, 0) >= @ColumnstoreDeletedRowsPercentThreshold
                     THEN 1 ELSE 0 END AS Qualifies
     ) AS q

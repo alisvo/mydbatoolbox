@@ -26,14 +26,27 @@ DECLARE @Declared NVARCHAR(128) =
 );
 
 DECLARE @Col NVARCHAR(258) = QUOTENAME(@ColumnName);
+DECLARE @LenCol NVARCHAR(300) =
+(
+    SELECT CASE TYPE_NAME(c.system_type_id)
+               WHEN N'text'  THEN N'CAST(' + @Col + N' AS varchar(max))'
+               WHEN N'ntext' THEN N'CAST(' + @Col + N' AS nvarchar(max))'
+               WHEN N'xml'   THEN N'CAST(' + @Col + N' AS nvarchar(max))'
+               WHEN N'image' THEN N'CAST(' + @Col + N' AS varbinary(max))'
+               ELSE @Col
+           END
+    FROM sys.columns AS c
+    WHERE c.object_id = OBJECT_ID(@FullName)
+      AND c.name = @ColumnName
+);
 
 DECLARE @Sql NVARCHAR(MAX) = N'
 SELECT
     @pDeclared                                             AS declared_type,
     COUNT_BIG(*)                                           AS total_rows,
-    COUNT_BIG(' + @Col + N')                               AS non_null_rows,
-    MAX(LEN(' + @Col + N'))                                AS max_len_chars,
-    CAST(AVG(CAST(LEN(' + @Col + N') AS decimal(18,2))) AS decimal(18,2)) AS avg_len_chars,
+    COUNT_BIG(CASE WHEN ' + @Col + N' IS NOT NULL THEN 1 END) AS non_null_rows,
+    MAX(LEN(' + @LenCol + N'))                             AS max_len_chars,
+    CAST(AVG(CAST(LEN(' + @LenCol + N') AS decimal(18,2))) AS decimal(18,2)) AS avg_len_chars,
     MAX(DATALENGTH(' + @Col + N'))                         AS max_bytes,
     CAST(AVG(CAST(DATALENGTH(' + @Col + N') AS decimal(18,2))) AS decimal(18,2)) AS avg_bytes
 FROM ' + @FullName + N';';

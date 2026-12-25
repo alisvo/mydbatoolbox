@@ -8,6 +8,7 @@ WITH parts AS (
            pf.function_id,
            pf.name                                         AS function_name,
            pf.fanout,
+           pf.boundary_value_on_right,
            ty.name                                         AS type_name,
            v.value                                         AS last_boundary
     FROM sys.tables t
@@ -21,8 +22,11 @@ WITH parts AS (
 SELECT
     'boundaries run out'                                                        AS problem,
     p.table_name,
-    CONCAT('last boundary of ', p.function_name, ' is ', CONVERT(varchar(40), p.last_boundary, 121)) AS detail,
-    'create_future_partitions.sql'                                              AS fix
+    CASE WHEN p.last_boundary IS NULL THEN CONCAT(p.function_name, ' has no boundaries')
+         ELSE CONCAT('last boundary of ', p.function_name, ' is ', CONVERT(varchar(40), p.last_boundary, 121)) END AS detail,
+    CASE WHEN p.last_boundary IS NOT NULL AND p.boundary_value_on_right = 1 AND p.type_name <> N'datetimeoffset'
+         THEN 'create_future_partitions.sql'
+         ELSE 'add the boundary by hand: ALTER PARTITION SCHEME ... NEXT USED, then ALTER PARTITION FUNCTION ... SPLIT RANGE' END AS fix
 FROM parts p
 WHERE p.type_name IN (N'date', N'datetime', N'datetime2', N'smalldatetime', N'datetimeoffset')
   AND (p.last_boundary IS NULL

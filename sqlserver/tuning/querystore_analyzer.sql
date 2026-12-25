@@ -34,19 +34,21 @@ SELECT
     o.current_storage_size_mb,
     o.max_storage_size_mb,
     CAST(100.0 * o.current_storage_size_mb / NULLIF(o.max_storage_size_mb, 0) AS decimal(5,1)) AS storage_pct_used,
-    CAST(SWITCHOFFSET(x.newest_interval_end, @display_offset) AS datetime2(0)) AS data_recorded_until,
+    CAST(SWITCHOFFSET(x.last_execution_time, @display_offset) AS datetime2(0)) AS data_recorded_until,
     CASE
         WHEN o.actual_state_desc <> 'READ_WRITE'
             THEN 'WARNING: Query Store is not READ_WRITE, data may be missing'
-        WHEN x.newest_interval_end IS NULL OR x.newest_interval_end < DATEADD(HOUR, -2, SYSDATETIMEOFFSET())
+        WHEN x.last_execution_time IS NULL OR x.last_execution_time < DATEADD(HOUR, -2, SYSDATETIMEOFFSET())
             THEN 'WARNING: nothing recorded in the last 2 hours (idle database, or capture has stopped)'
         WHEN 100.0 * o.current_storage_size_mb / NULLIF(o.max_storage_size_mb, 0) >= 80
             THEN 'WARNING: Query Store storage is over 80% full'
         ELSE 'OK'
     END AS query_store_status
 FROM sys.database_query_store_options AS o
-CROSS JOIN (SELECT MAX(end_time) AS newest_interval_end
-              FROM sys.query_store_runtime_stats_interval) AS x;
+CROSS JOIN (SELECT MAX(last_execution_time) AS last_execution_time
+              FROM sys.query_store_runtime_stats) AS x;
+
+DECLARE @now datetimeoffset = SYSDATETIMEOFFSET();
 
 DROP TABLE IF EXISTS #rs;
 
@@ -56,6 +58,7 @@ SELECT
     rsi.runtime_stats_interval_id,
     rsi.start_time,
     rsi.end_time,
+    DATEDIFF(SECOND, rsi.start_time, CASE WHEN rsi.end_time > @now THEN @now ELSE rsi.end_time END) AS interval_seconds,
     SUM(rs.count_executions)                            AS executions,
     SUM(rs.avg_duration          * rs.count_executions) AS duration_us,
     SUM(rs.avg_cpu_time          * rs.count_executions) AS cpu_us,
@@ -159,9 +162,9 @@ SELECT
     r.logical_reads / NULLIF(r.executions, 0)          AS avg_logical_reads,
     r.cpu_us / 1000.0 AS total_cpu_ms,
     r.logical_reads   AS total_logical_reads,
-    CAST(100.0 * r.cpu_us / NULLIF(@vcores * DATEDIFF(SECOND, r.start_time, r.end_time) * 1e6, 0)
+    CAST(100.0 * r.cpu_us / NULLIF(@vcores * r.interval_seconds * 1e6, 0)
          AS decimal(10,2)) AS approx_cpu_pct_of_instance,
-    CAST(r.duration_us / NULLIF(DATEDIFF(SECOND, r.start_time, r.end_time) * 1e6, 0)
+    CAST(r.duration_us / NULLIF(r.interval_seconds * 1e6, 0)
          AS decimal(10,2)) AS approx_avg_concurrent_running
 FROM #rs r
 JOIN #target t ON t.query_id = r.query_id
@@ -172,9 +175,9 @@ BEGIN;
 WITH x AS (
     SELECT
         r.*,
-        CAST(100.0 * r.cpu_us / NULLIF(@vcores * DATEDIFF(SECOND, r.start_time, r.end_time) * 1e6, 0)
+        CAST(100.0 * r.cpu_us / NULLIF(@vcores * r.interval_seconds * 1e6, 0)
              AS decimal(10,2)) AS approx_cpu_pct_of_instance,
-        CAST(r.duration_us / NULLIF(DATEDIFF(SECOND, r.start_time, r.end_time) * 1e6, 0)
+        CAST(r.duration_us / NULLIF(r.interval_seconds * 1e6, 0)
              AS decimal(10,2)) AS approx_avg_concurrent_running,
         ROW_NUMBER() OVER (PARTITION BY r.runtime_stats_interval_id ORDER BY r.cpu_us DESC) AS rn
     FROM #rs r

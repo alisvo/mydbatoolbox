@@ -31,6 +31,9 @@ SELECT @Last = CONVERT(datetime2(7), value)
 FROM sys.partition_range_values
 WHERE function_id = @FunctionId AND boundary_id = @Fanout - 1;
 
+IF @Last IS NULL
+    THROW 50000, 'The partition function has no boundary to continue from. Add the first one by hand.', 1;
+
 SELECT @LastRows = SUM(s.row_count)
 FROM sys.dm_db_partition_stats s
 JOIN sys.indexes i            ON i.object_id = s.object_id AND i.index_id = s.index_id AND i.index_id IN (0, 1)

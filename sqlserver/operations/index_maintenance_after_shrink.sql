@@ -1,4 +1,5 @@
 SET NOCOUNT ON;
+SET QUOTED_IDENTIFIER ON;
 
 DECLARE @MinPageCount       int   = 1000;
 DECLARE @ReorganizePercent  float = 5;
@@ -24,8 +25,9 @@ IF OBJECT_ID('tempdb..#idx') IS NOT NULL DROP TABLE #idx;
 SELECT  s.name                                  AS schema_name,
         o.name                                  AS table_name,
         i.name                                  AS index_name,
-        MAX(ps.avg_fragmentation_in_percent)    AS frag,
-        SUM(ps.page_count)                      AS page_count,
+        CASE WHEN pc.partitions > 1 THEN ps.partition_number END AS partition_number,
+        ps.avg_fragmentation_in_percent         AS frag,
+        ps.page_count,
         i.allow_page_locks,
         CASE WHEN EXISTS (SELECT 1
                           FROM sys.index_columns ic
@@ -40,32 +42,35 @@ FROM    sys.dm_db_index_physical_stats(DB_ID(), NULL, NULL, NULL, 'LIMITED') ps
 JOIN    sys.indexes i ON i.object_id = ps.object_id AND i.index_id = ps.index_id
 JOIN    sys.objects o ON o.object_id = i.object_id
 JOIN    sys.schemas s ON s.schema_id = o.schema_id
+CROSS APPLY (SELECT COUNT(*) AS partitions
+             FROM sys.partitions p
+             WHERE p.object_id = i.object_id AND p.index_id = i.index_id) pc
 WHERE   ps.index_id > 0
   AND   ps.alloc_unit_type_desc = 'IN_ROW_DATA'
   AND   i.type IN (1, 2)
   AND   i.is_disabled = 0
   AND   i.is_hypothetical = 0
   AND   o.is_ms_shipped = 0
-GROUP BY s.name, o.name, i.name, i.allow_page_locks, i.object_id, i.index_id, i.type
-HAVING  SUM(ps.page_count) >= @MinPageCount
-   AND  MAX(ps.avg_fragmentation_in_percent) >= @ReorganizePercent;
+  AND   ps.page_count >= @MinPageCount
+  AND   ps.avg_fragmentation_in_percent >= @ReorganizePercent;
 
 DECLARE @total int = (SELECT COUNT(*) FROM #idx), @n int = 0;
-RAISERROR('Indexes to process: %d', 0, 1, @total) WITH NOWAIT;
+RAISERROR('Indexes or partitions to process: %d', 0, 1, @total) WITH NOWAIT;
 
-DECLARE @reorganized TABLE (schema_name sysname, table_name sysname, index_name sysname);
+DECLARE @stats TABLE (schema_name sysname, table_name sysname, index_name sysname);
 
-DECLARE @s sysname, @t sysname, @i sysname, @f float, @p bigint, @apl bit, @rok bit,
-        @target nvarchar(600), @sql nvarchar(max), @op nvarchar(40), @resumable bit,
+DECLARE @s sysname, @t sysname, @i sysname, @f float, @p bigint, @apl bit, @rok bit, @pn int,
+        @target nvarchar(600), @part nvarchar(40), @name nvarchar(450),
+        @sql nvarchar(max), @op nvarchar(60), @resumable bit,
         @start datetime2, @err nvarchar(2000);
 
 DECLARE c CURSOR LOCAL FAST_FORWARD FOR
-    SELECT schema_name, table_name, index_name, frag, page_count, allow_page_locks, resumable_ok
+    SELECT schema_name, table_name, index_name, frag, page_count, allow_page_locks, resumable_ok, partition_number
     FROM #idx
     ORDER BY page_count DESC;
 
 OPEN c;
-FETCH NEXT FROM c INTO @s, @t, @i, @f, @p, @apl, @rok;
+FETCH NEXT FROM c INTO @s, @t, @i, @f, @p, @apl, @rok, @pn;
 
 WHILE @@FETCH_STATUS = 0
 BEGIN
@@ -74,6 +79,8 @@ BEGIN
     SET @op = NULL;
     SET @err = NULL;
     SET @target = QUOTENAME(@i) + N' ON ' + QUOTENAME(@s) + N'.' + QUOTENAME(@t);
+    SET @part = CASE WHEN @pn IS NULL THEN N'' ELSE N' PARTITION = ' + CAST(@pn AS nvarchar(10)) END;
+    SET @name = CONCAT(@s, '.', @t, '.', @i, CASE WHEN @pn IS NOT NULL THEN CONCAT(' partition ', @pn) END);
 
     IF @canOnline = 1 AND (@f >= @RebuildPercent OR @apl = 0)
     BEGIN
@@ -85,7 +92,7 @@ BEGIN
 
     IF @op IS NULL
     BEGIN
-        SET @msg = CONCAT('(', @n, '/', @total, ') SKIPPED (ALLOW_PAGE_LOCKS = OFF, REORGANIZE impossible): ', @s, '.', @t, '.', @i);
+        SET @msg = CONCAT('(', @n, '/', @total, ') SKIPPED (ALLOW_PAGE_LOCKS = OFF, REORGANIZE impossible): ', @name);
         RAISERROR('%s', 0, 1, @msg) WITH NOWAIT;
     END
     ELSE
@@ -94,24 +101,37 @@ BEGIN
         BEGIN TRY
             IF @op = N'REORGANIZE'
             BEGIN
-                SET @sql = N'ALTER INDEX ' + @target + N' REORGANIZE;';
+                SET @sql = N'ALTER INDEX ' + @target + N' REORGANIZE' + @part + N';';
                 EXEC sys.sp_executesql @sql;
-                INSERT @reorganized VALUES (@s, @t, @i);
+                INSERT @stats VALUES (@s, @t, @i);
             END
             ELSE
             BEGIN
                 SET @sql = N'ALTER INDEX ' + @target
-                         + N' REBUILD WITH (ONLINE = ON (WAIT_AT_LOW_PRIORITY (MAX_DURATION = 1 MINUTES, ABORT_AFTER_WAIT = SELF))'
+                         + N' REBUILD' + @part + N' WITH (ONLINE = ON (WAIT_AT_LOW_PRIORITY (MAX_DURATION = 1 MINUTES, ABORT_AFTER_WAIT = SELF))'
                          + CASE WHEN @resumable = 1 THEN N', RESUMABLE = ON' ELSE N'' END
-                         + N', MAXDOP = ' + CAST(@MaxDop AS nvarchar(10)) + N');';
+                         + N', MAXDOP = ' + CAST(CASE WHEN @apl = 0 THEN 1 ELSE @MaxDop END AS nvarchar(10)) + N');';
                 BEGIN TRY
                     EXEC sys.sp_executesql @sql;
+                    IF @pn IS NOT NULL INSERT @stats VALUES (@s, @t, @i);
                 END TRY
                 BEGIN CATCH
-                    IF @resumable = 0 OR ERROR_MESSAGE() NOT LIKE N'%esumable%' THROW;
-                    SET @op = N'REBUILD (not resumable)';
-                    SET @sql = REPLACE(@sql, N', RESUMABLE = ON', N'');
-                    EXEC sys.sp_executesql @sql;
+                    IF ERROR_NUMBER() = 2725 AND @apl = 1
+                    BEGIN
+                        SET @op = N'REORGANIZE (online rebuild not possible)';
+                        SET @sql = N'ALTER INDEX ' + @target + N' REORGANIZE' + @part + N';';
+                        EXEC sys.sp_executesql @sql;
+                        INSERT @stats VALUES (@s, @t, @i);
+                    END
+                    ELSE IF @resumable = 1 AND ERROR_MESSAGE() LIKE N'%esumable%'
+                    BEGIN
+                        SET @op = N'REBUILD (not resumable)';
+                        SET @sql = REPLACE(@sql, N', RESUMABLE = ON', N'');
+                        EXEC sys.sp_executesql @sql;
+                        IF @pn IS NOT NULL INSERT @stats VALUES (@s, @t, @i);
+                    END
+                    ELSE
+                        THROW;
                 END CATCH
             END
         END TRY
@@ -121,25 +141,25 @@ BEGIN
 
         SET @msg = CONCAT('(', @n, '/', @total, ') ', @op,
                           CASE WHEN @err IS NULL THEN ' OK  ' ELSE ' ERROR  ' END,
-                          @s, '.', @t, '.', @i,
+                          @name,
                           '  frag=', CAST(@f AS decimal(5,1)), '%  pages=', @p,
                           '  time=', DATEDIFF(SECOND, @start, SYSDATETIME()), 's',
                           CASE WHEN @err IS NOT NULL THEN '  -> ' + @err ELSE '' END);
         RAISERROR('%s', 0, 1, @msg) WITH NOWAIT;
     END
 
-    FETCH NEXT FROM c INTO @s, @t, @i, @f, @p, @apl, @rok;
+    FETCH NEXT FROM c INTO @s, @t, @i, @f, @p, @apl, @rok, @pn;
 END
 
 CLOSE c;
 DEALLOCATE c;
 
-IF @UpdateStatistics = 1 AND EXISTS (SELECT 1 FROM @reorganized)
+IF @UpdateStatistics = 1 AND EXISTS (SELECT 1 FROM @stats)
 BEGIN
-    RAISERROR('Updating statistics of the reorganized indexes...', 0, 1) WITH NOWAIT;
+    RAISERROR('Updating statistics of the reorganized indexes and rebuilt partitions...', 0, 1) WITH NOWAIT;
 
     DECLARE st CURSOR LOCAL FAST_FORWARD FOR
-        SELECT schema_name, table_name, index_name FROM @reorganized;
+        SELECT DISTINCT schema_name, table_name, index_name FROM @stats;
     OPEN st;
     FETCH NEXT FROM st INTO @s, @t, @i;
     WHILE @@FETCH_STATUS = 0

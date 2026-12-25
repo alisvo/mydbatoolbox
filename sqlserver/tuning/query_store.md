@@ -26,7 +26,7 @@ Azure SQL Database ve SQL Server üzerinde Query Store'un kurulumu, yapılandır
 
 Query Store, veritabanı seviyesinde çalışan bir "uçuş kayıt cihazı"dır. Çalıştırılan sorguların metnini, üretilen execution plan'ları ve her plan için çalışma istatistiklerini (CPU, süre, logical read, bekleme türleri) zaman aralıkları hâlinde saklar.
 
-Plan cache'ten farkı: **plan cache uçucudur**, restart/failover/memory pressure ile silinir. Query Store veriyi kullanıcı tablolarında kalıcı tutar, dolayısıyla "geçen salı gece 03:00'te ne yavaşladı" sorusuna cevap verebilir.
+Plan cache'ten farkı: **plan cache uçucudur**, restart/failover/memory pressure ile silinir. Query Store veriyi veritabanının içindeki sistem tablolarında kalıcı tutar, dolayısıyla "geçen salı gece 03:00'te ne yavaşladı" sorusuna cevap verebilir.
 
 Tipik kullanım alanları:
 
@@ -116,10 +116,10 @@ ALTER DATABASE CURRENT SET QUERY_STORE (MAX_STORAGE_SIZE_MB = 1024);
 | Ayar | Tip / geçerli değerler | Varsayılan | Not |
 |---|---|---|---|
 | `OPERATION_MODE` | `OFF`, `READ_ONLY`, `READ_WRITE` | `READ_WRITE` | `READ_ONLY` = okur ama yeni kayıt almaz |
-| `MAX_STORAGE_SIZE_MB` | tam sayı | SQL Server ≤2017: 100<br>SQL Server 2019+: 1024<br>Azure SQL Premium: 1024<br>Azure SQL Basic: 10 | Dolunca `READ_ONLY`'ye düşer |
+| `MAX_STORAGE_SIZE_MB` | tam sayı | SQL Server ≤2017: 100<br>SQL Server 2019+: 1000<br>Azure SQL Premium: 1024<br>Azure SQL Basic: 10 | Dolunca `READ_ONLY`'ye düşer |
 | `SIZE_BASED_CLEANUP_MODE` | `OFF`, `AUTO` | `AUTO` | %90'da tetiklenir, %80'e inince durur |
 | `CLEANUP_POLICY (STALE_QUERY_THRESHOLD_DAYS)` | tam sayı, `0` = kapalı | 30 (Azure Basic: 7) | Zaman bazlı temizlik |
-| `QUERY_CAPTURE_MODE` | `ALL`, `AUTO`, `NONE`, `CUSTOM` | SQL Server: `ALL`<br>Azure SQL: `AUTO` | `NONE` yalnızca zaten yakalanmış sorguları izlemeye devam eder |
+| `QUERY_CAPTURE_MODE` | `ALL`, `AUTO`, `NONE`, `CUSTOM` | SQL Server 2016–2017: `ALL`<br>SQL Server 2019+: `AUTO`<br>Azure SQL: `AUTO` | `NONE` yalnızca zaten yakalanmış sorguları izlemeye devam eder |
 | `MAX_PLANS_PER_QUERY` | tam sayı, `0` = sınırsız | 200 | Aşılırsa yeni planlar kaydedilmez |
 | `INTERVAL_LENGTH_MINUTES` | **yalnızca** 1, 5, 10, 15, 30, 60, 1440 | 60 | Başka değer kabul edilmez |
 | `DATA_FLUSH_INTERVAL_SECONDS` | tam sayı | 900 | Bellekten diske yazma sıklığı |
@@ -127,7 +127,7 @@ ALTER DATABASE CURRENT SET QUERY_STORE (MAX_STORAGE_SIZE_MB = 1024);
 
 ### CUSTOM yakalama modu
 
-`AUTO` yeterince seçici değilse eşikler elle belirlenebilir:
+`AUTO` yeterince seçici değilse eşikler elle belirlenebilir (SQL Server 2019+ ve Azure SQL):
 
 ```sql
 ALTER DATABASE CURRENT SET QUERY_STORE (
@@ -185,13 +185,14 @@ EXEC sys.sp_query_store_flush_db;
 ALTER DATABASE CURRENT SET QUERY_STORE CLEAR;
 ```
 
-> **Geri dönüşü yoktur.** Tüm sorgu metinleri, planlar, çalışma istatistikleri ve bekleme verileri silinir. Öncesinde önemli baseline'ları dışarı almış olun.
+> **Geri dönüşü yoktur.** Tüm sorgu metinleri, planlar, çalışma istatistikleri ve bekleme verileri silinir. Öncesinde önemli baseline'ları dışarı almış olun. `CLEAR ALL` yazmak da aynı işi yapar: o da **her şeyi** siler.
 
-Yalnızca çalışma istatistiklerini silip sorgu/plan kayıtlarını korumak için:
+### Yalnızca bir planın istatistiklerini silme
+
+Sorgu ve plan kayıtları kalır, yalnızca o planın çalışma istatistikleri sıfırlanır. Bunu bütün planlar için tek seferde yapan bir komut yoktur.
 
 ```sql
-ALTER DATABASE CURRENT SET QUERY_STORE CLEAR ALL;   -- her şey
-EXEC sys.sp_query_store_reset_exec_stats @plan_id = 1234;  -- tek plan
+EXEC sys.sp_query_store_reset_exec_stats @plan_id = 1234;
 ```
 
 ### Tek bir sorguyu veya planı silme
@@ -288,11 +289,16 @@ ALTER DATABASE CURRENT SET QUERY_STORE (OPERATION_MODE = READ_WRITE);
 
 ### ERROR durumu
 
-`actual_state_desc = 'ERROR'` görülürse Query Store tutarlılık kontrolünden geçirilmelidir:
+`actual_state_desc = 'ERROR'` görülürse Query Store tutarlılık kontrolünden geçirilmelidir. Kontrol yalnızca Query Store **kapalıyken** çalışır; açıkken `Msg 12427` hatası verir. Kapatmak kayıtlı veriyi silmez. İşlem uzun sürebilir, bakım penceresinde çalıştırın:
 
 ```sql
--- Bu işlem uzun sürebilir, bakım penceresinde çalıştırın
+ALTER DATABASE CURRENT SET QUERY_STORE = OFF;
+GO
 EXEC sys.sp_query_store_consistency_check;
+GO
+ALTER DATABASE CURRENT SET QUERY_STORE = ON;
+GO
+ALTER DATABASE CURRENT SET QUERY_STORE (OPERATION_MODE = READ_WRITE);
 ```
 
 ---
@@ -334,7 +340,15 @@ FROM dbo.Tablo t
 JOIN OPENJSON(@idsJson) WITH (Id int '$') j ON j.Id = t.Id;
 ```
 
-Entity Framework Core 8 ve sonrası `Contains()` çağrılarını otomatik olarak `OPENJSON`'a çevirir; eski sürümlerde her eleman ayrı parametre olarak gönderilir.
+Entity Framework Core'da `Contains()` çağrısının ürettiği SQL sürüme göre değişir:
+
+| EF Core | Varsayılan davranış |
+|---|---|
+| 7 ve öncesi | Değerler sorgu metnine sabit olarak yazılır: her farklı liste ayrı bir metin |
+| 8 ve 9 | Tek parametre ve `OPENJSON`: sabit metin |
+| 10 | Yeniden her eleman için ayrı parametre. Parametre sayısı belirli basamaklara yuvarlandığı için farklı metin sayısı sınırlı kalır |
+
+EF Core 10'da `OPENJSON` istiyorsanız sorguda `EF.Parameter(ids)` kullanın. Ayrıntı: [EF Core 10 breaking changes](https://learn.microsoft.com/en-us/ef/core/what-is-new/ef-core-10.0/breaking-changes).
 
 Parametrelenmemiş sorguları tespit etmek için:
 

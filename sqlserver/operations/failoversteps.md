@@ -84,7 +84,7 @@ Tüm satırlarda `SYNCHRONIZED`, `HEALTHY` ve `is_failover_ready = 1` görülmel
 
 ### Adım 2: Failover Komutunu Çalıştırın
 
-Failover komutu her zaman **hedef sunucu** (yeni Primary olacak sunucu) üzerinden çalıştırılır. SSMS'te **PROD04**'e bağlanıp:
+Failover komutu her zaman **hedef sunucu** (yeni Primary olacak sunucu) üzerinden çalıştırılır. SSMS'te **PROD04**'e bağlanıp `master` veritabanı seçiliyken (AG komutları başka veritabanında `Msg 35208` verir):
 
 ```sql
 -- DİKKAT: Bu komut mutlaka hedef Secondary sunucuda (örn: PROD04) çalıştırılmalıdır!
