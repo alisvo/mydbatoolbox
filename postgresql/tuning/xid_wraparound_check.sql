@@ -1,5 +1,6 @@
 SELECT
     datname,
+    datallowconn AS allows_connections,
     age(datfrozenxid) AS xid_age,
     round(100.0 * age(datfrozenxid) / current_setting('autovacuum_freeze_max_age')::numeric, 1) AS xid_pct_of_freeze_max_age,
     round(100.0 * age(datfrozenxid) / 2147483648, 1) AS xid_pct_of_wraparound_limit,
@@ -7,7 +8,6 @@ SELECT
     round(100.0 * mxid_age(datminmxid) / current_setting('autovacuum_multixact_freeze_max_age')::numeric, 1) AS multixact_pct_of_freeze_max_age,
     round(100.0 * mxid_age(datminmxid) / 2147483648, 1) AS multixact_pct_of_wraparound_limit
 FROM pg_database
-WHERE datallowconn
 ORDER BY GREATEST(age(datfrozenxid), mxid_age(datminmxid)) DESC;
 
 SELECT

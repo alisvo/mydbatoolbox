@@ -11,7 +11,7 @@ WITH t AS (
            (SELECT count(DISTINCT ps.attname) FROM pg_stats ps
              WHERE ps.schemaname = n.nspname AND ps.tablename = c.relname)          AS stats_cols,
            (SELECT count(*) FROM pg_attribute a
-             WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+             WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated <> 'v'
                AND (a.attstattarget IS NULL OR a.attstattarget <> 0))              AS total_cols,
            COALESCE(o.analyze_threshold, current_setting('autovacuum_analyze_threshold')::numeric)       AS analyze_threshold,
            COALESCE(o.analyze_scale_factor, current_setting('autovacuum_analyze_scale_factor')::numeric) AS analyze_scale_factor

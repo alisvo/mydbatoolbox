@@ -1,5 +1,7 @@
 #!/bin/bash
 
+umask 077
+
 BACKUP_ROOT=${BACKUP_ROOT:-/backup/pg_dump}
 RETENTION_DAYS=${RETENTION_DAYS:-7}
 JOBS=${JOBS:-4}
@@ -56,6 +58,7 @@ if [ "$failed" -eq 0 ]; then
     touch "$RUN_DIR/BACKUP_OK"
     find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -mtime +"$RETENTION_DAYS" ! -path "$RUN_DIR" -print0 |
     while IFS= read -r -d '' old; do
+        [[ "${old##*/}" =~ ^[0-9]{8}_[0-9]{6}$ && -f "$old/backup.log" ]] || continue
         rm -rf -- "$old" && log "removed $old"
     done
     log "end OK"

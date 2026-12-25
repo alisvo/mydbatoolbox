@@ -17,6 +17,11 @@ WITH table_options AS (
             current_setting('autovacuum_vacuum_scale_factor')::numeric
         ) AS autovacuum_vacuum_scale_factor,
 
+        NULLIF(COALESCE(
+            (MAX(opt.option_value) FILTER (WHERE opt.option_name = 'autovacuum_vacuum_max_threshold'))::numeric,
+            current_setting('autovacuum_vacuum_max_threshold', true)::numeric
+        ), -1) AS autovacuum_vacuum_max_threshold,
+
         COALESCE(
             (MAX(opt.option_value) FILTER (WHERE opt.option_name = 'autovacuum_analyze_threshold'))::numeric,
             current_setting('autovacuum_analyze_threshold')::numeric
@@ -57,9 +62,10 @@ base AS (
 
         o.autovacuum_enabled,
 
-        (
+        LEAST(
             o.autovacuum_vacuum_threshold
-            + o.autovacuum_vacuum_scale_factor * GREATEST(c.reltuples::numeric, 0)
+            + o.autovacuum_vacuum_scale_factor * GREATEST(c.reltuples::numeric, 0),
+            o.autovacuum_vacuum_max_threshold
         ) AS vacuum_threshold_tuples,
 
         (

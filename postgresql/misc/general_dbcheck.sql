@@ -58,20 +58,24 @@ cache_hit AS (
 ),
 long_raw AS (
     SELECT pid, datname, usename, state,
-           CASE WHEN state = 'active' THEN now() - query_start ELSE now() - xact_start END AS duration,
+           CASE WHEN state = 'active' THEN GREATEST(now() - query_start, now() - xact_start)
+                ELSE now() - xact_start END AS duration,
+           CASE WHEN state = 'active' AND now() - query_start <= interval '5 minutes'
+                THEN ' (open transaction, current query '
+                     || date_trunc('second', GREATEST(now() - query_start, interval '0')) || ')' END AS note,
            left(regexp_replace(query, '\s+', ' ', 'g'), 60) AS query
       FROM pg_stat_activity
      WHERE backend_type = 'client backend'
        AND pid <> pg_backend_pid()
        AND (   (state = 'active' AND now() - query_start > interval '5 minutes')
-            OR (state LIKE 'idle in transaction%' AND now() - xact_start > interval '5 minutes'))
+            OR (state <> 'idle' AND now() - xact_start > interval '5 minutes'))
 ),
 long_running AS (
     SELECT '5. Long running (query > 5 min, open transaction > 5 min)'::text AS category,
            x.metric, x.value, 5 AS cat_order, x.sub_order
       FROM (SELECT 'pid ' || pid || ' ' || COALESCE(usename, '?') || '@' || COALESCE(datname, '?')
                    || ' [' || state || '] ' || COALESCE(query, ''),
-                   date_trunc('second', duration)::text,
+                   date_trunc('second', duration)::text || COALESCE(note, ''),
                    row_number() OVER (ORDER BY duration DESC)
               FROM long_raw
             UNION ALL

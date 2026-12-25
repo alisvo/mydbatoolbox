@@ -1,7 +1,9 @@
 SELECT p.pid,
        p.datname,
-       p.relid::regclass       AS table_name,
-       p.index_relid::regclass AS index_name,
+       CASE WHEN p.datname = current_database() THEN p.relid::regclass::text
+            ELSE 'oid ' || p.relid || ' in database ' || p.datname END                     AS table_name,
+       CASE WHEN p.datname = current_database() THEN NULLIF(p.index_relid, 0)::regclass::text
+            ELSE 'oid ' || NULLIF(p.index_relid, 0) || ' in database ' || p.datname END    AS index_name,
        p.command,
        p.phase,
        COALESCE(round(100.0 * p.blocks_done / nullif(p.blocks_total, 0), 1),

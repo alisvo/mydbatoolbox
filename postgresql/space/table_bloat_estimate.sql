@@ -30,8 +30,10 @@ cols AS (
     SELECT
         a.attrelid,
         row_number() OVER (PARTITION BY a.attrelid ORDER BY a.attnum)  AS rn,
-        COALESCE(s.null_frac, 0)::numeric                              AS null_frac,
-        COALESCE(s.avg_width, NULLIF(t.typlen, -1), 0)                 AS width,
+        CASE WHEN a.attgenerated = 'v' THEN 1
+             ELSE COALESCE(s.null_frac, 0) END::numeric                AS null_frac,
+        CASE WHEN a.attgenerated = 'v' THEN 0
+             ELSE COALESCE(s.avg_width, NULLIF(t.typlen, -1), 0) END   AS width,
         CASE
             WHEN t.typlen = -1 AND COALESCE(s.avg_width, 0) < 127 THEN 1
             WHEN t.typalign = 'd' THEN 8
@@ -39,7 +41,7 @@ cols AS (
             WHEN t.typalign = 's' THEN 2
             ELSE 1
         END                                                            AS al,
-        s.attname IS NULL                                              AS no_stats
+        s.attname IS NULL AND a.attgenerated <> 'v'                    AS no_stats
     FROM pg_attribute a
     JOIN tbl          ON tbl.oid = a.attrelid
     JOIN pg_type t    ON t.oid = a.atttypid

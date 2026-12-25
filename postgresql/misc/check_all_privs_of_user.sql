@@ -1,11 +1,19 @@
 WITH RECURSIVE target AS (
   SELECT 'test_user'::text AS target_role
 ),
+memberships AS (
+  SELECT m.member, m.roleid, false AS implicit FROM pg_auth_members m
+  UNION
+  SELECT d.datdba, r.oid, true
+    FROM pg_database d
+    JOIN pg_roles r ON r.rolname = 'pg_database_owner'
+   WHERE d.datname = current_database()
+),
 role_tree AS (
   SELECT oid AS roleid, rolname FROM pg_roles WHERE rolname = (SELECT target_role FROM target)
   UNION
   SELECT m.roleid, pr.rolname
-    FROM pg_auth_members m
+    FROM memberships m
     JOIN pg_roles pr ON pr.oid = m.roleid
     JOIN role_tree rt ON rt.roleid = m.member
 ),
@@ -32,6 +40,7 @@ predefined_mapping(rolname, note) AS (
          ('pg_read_all_stats',         'Reads all pg_stat_* views, including other sessions'' query text'),
          ('pg_monitor',                'pg_read_all_settings + pg_read_all_stats + pg_stat_scan_tables'),
          ('pg_signal_backend',         'Can cancel and terminate other non-superuser sessions'),
+         ('pg_database_owner',         'Every privilege of this role in the current database, e.g. ownership of schema public since PostgreSQL 15'),
          ('pg_read_server_files',      'Reads any file on the database server (COPY FROM file)'),
          ('pg_write_server_files',     'Writes any file on the database server (COPY TO file)'),
          ('pg_execute_server_program', 'Runs programs on the database server as the OS user of PostgreSQL (COPY ... PROGRAM)')
@@ -55,12 +64,13 @@ SELECT 'Cluster' AS level, 'role_attribute' AS object_type, NULL AS object_name,
 
 UNION ALL
 
-SELECT 'Cluster', 'role_membership', pr.rolname,
-       CASE WHEN pg_has_role((SELECT target_role FROM target)::name, m.roleid, 'USAGE') THEN 'MEMBER'
+SELECT DISTINCT 'Cluster', 'role_membership', pr.rolname,
+       CASE WHEN m.implicit THEN 'MEMBER (implicit: owner of this database)'
+            WHEN pg_has_role((SELECT target_role FROM target)::name, m.roleid, 'USAGE') THEN 'MEMBER'
             ELSE 'MEMBER (privileges not inherited: only after SET ROLE)'
        END,
        t.via
-  FROM pg_auth_members m
+  FROM memberships m
   JOIN pg_roles pr ON pr.oid = m.roleid
   JOIN all_target_roles t ON t.roleid = m.member
 

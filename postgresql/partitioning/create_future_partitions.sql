@@ -16,7 +16,8 @@ parent AS (
       AND a.atttypid IN ('date'::regtype, 'timestamp'::regtype, 'timestamptz'::regtype)
 ),
 bounds AS (
-    SELECT substring(pg_get_expr(c.relpartbound, c.oid) FROM 'TO \(''([^'']+)''\)') AS upper_bound
+    SELECT substring(pg_get_expr(c.relpartbound, c.oid) FROM 'TO \(''([^'']+)''\)') AS upper_bound,
+           pg_get_expr(c.relpartbound, c.oid) LIKE '%TO (MAXVALUE)'                 AS open_ended
     FROM parent p
     JOIN pg_inherits i ON i.inhparent = p.table_name
     JOIN pg_class c    ON c.oid = i.inhrelid
@@ -27,6 +28,7 @@ start_at AS (
                     ELSE b.upper_bound::timestamp END) AS first_from
     FROM bounds b
     CROSS JOIN parent p
+    HAVING NOT bool_or(b.open_ended)
 ),
 steps AS (
     SELECT p.*,

@@ -9,6 +9,7 @@ DECLARE
     v_others   text;
     v_skipped  text[] := ARRAY[]::text[];
     obj        record;
+    v_pg16     boolean := current_setting('server_version_num')::int >= 160000;
 BEGIN
     IF current_database() <> v_database THEN
         RAISE EXCEPTION 'Connected to database %, but v_database is %', current_database(), v_database
@@ -48,9 +49,10 @@ BEGIN
     END IF;
 
     FOREACH r IN ARRAY v_creators LOOP
-        IF NOT pg_has_role(current_user, r, 'MEMBER') THEN
-            RAISE EXCEPTION 'Current user % must be a member of % to set default privileges for it', current_user, r
-                USING HINT = format('GRANT %I TO %I;', r, current_user);
+        IF NOT pg_has_role(current_user, r, CASE WHEN v_pg16 THEN 'USAGE' ELSE 'MEMBER' END) THEN
+            RAISE EXCEPTION 'Current user % must be a member of % to set default privileges for it',
+                            current_user, r || CASE WHEN v_pg16 THEN ' and inherit its privileges' ELSE '' END
+                USING HINT = format('GRANT %I TO %I%s;', r, current_user, CASE WHEN v_pg16 THEN ' WITH INHERIT TRUE' ELSE '' END);
         END IF;
         EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA %I GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO %I',
                        r, v_schema, v_rw_role);

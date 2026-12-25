@@ -38,8 +38,7 @@ The scripts carry no comments; this file explains what they do, how to run them 
 | [partitioning/partition_overview.sql](partitioning/partition_overview.sql) | Partitioned tables with key, partition count, size and first and last bound |
 | [partitioning/partition_problems.sql](partitioning/partition_problems.sql) | Partitions running out, rows in the default partition, interrupted detaches, invalid parent indexes, missing parent statistics |
 | [partitioning/create_future_partitions.sql](partitioning/create_future_partitions.sql) | Generates the commands that add the next partitions to a date-partitioned table |
-
-The other files in this folder are not documented here yet.
+| [upgrades/pg_upgrade_example.md](upgrades/pg_upgrade_example.md) | Guide (in Turkish): major version upgrade with `pg_upgrade` on RHEL-based systems, with 15 to 18 as the example |
 
 ---
 
@@ -59,7 +58,7 @@ Requires PostgreSQL 13 or later. It works on a primary and on a standby. To see 
 | 2 | Connections | Server, current DB | Client connections against `max_connections` (all databases), then this database's connections by state |
 | 3 | Largest tables | Current DB | Top 5 tables by total size: table, indexes and TOAST together. A partitioned table is shown once, with the sum of its partitions |
 | 4 | Cache | Current DB | Buffer cache hit ratio since the last statistics reset |
-| 5 | Long running | Server | Top 5 by duration: queries running for more than 5 minutes, and transactions open for more than 5 minutes (`idle in transaction`, measured from the transaction start). Long open transactions stop vacuum from cleaning up |
+| 5 | Long running | Server | Top 5 by duration: queries running for more than 5 minutes, and transactions open for more than 5 minutes, measured from the transaction start. This includes `idle in transaction` sessions and sessions that keep running short queries inside one old transaction; those are marked `open transaction, current query hh:mm:ss`. Long open transactions stop vacuum from cleaning up |
 | 6 | Blocked sessions | Server | Top 5 sessions waiting on a lock, with the pids that block them |
 | 7 | Dead tuples | Current DB | Top 5 tables by dead tuples, with the dead percentage and the last (auto)vacuum |
 | 8 | Wraparound | Server | Top 3 databases by transaction ID age and multixact age, as a percentage of the 2^31 hard limit. With default settings autovacuum starts an anti-wraparound vacuum at 200 million (`autovacuum_freeze_max_age`, about 9% of the limit), so values well above that mean vacuum is falling behind |
@@ -103,7 +102,8 @@ The Azure admin is not a superuser, so some steps need extra privileges. The scr
 
 | Message | Cause | Fix |
 |---|---|---|
-| `must be a member of <creator> to set default privileges for it` | `ALTER DEFAULT PRIVILEGES FOR ROLE x` requires membership of x | `GRANT <creator> TO <admin>;` |
+| `must be a member of <creator> to set default privileges for it` (PostgreSQL 14 and 15) | `ALTER DEFAULT PRIVILEGES FOR ROLE x` requires membership of x | `GRANT <creator> TO <admin>;` |
+| `must be a member of <creator> and inherit its privileges to set default privileges for it` (PostgreSQL 16+) | Since 16, membership alone is not enough: the admin must also inherit the privileges of x. A `NOINHERIT` admin, or a membership granted `WITH INHERIT FALSE`, does not | `GRANT <creator> TO <admin> WITH INHERIT TRUE;` |
 | `Not granted on N existing object(s) owned by roles that <admin> cannot act as` | Privileges on an object can only be granted by its owner (or a member of the owner role) | Run the script as that owner, or grant the admin membership of the owner role. The other objects are still granted |
 | `may not grant role <rw_role> to <user>` | Only the creator of a role, or a role with `ADMIN OPTION` on it, may grant it (PostgreSQL 16+) | Run as the role's creator, or `GRANT <rw_role> TO <admin> WITH ADMIN OPTION;` |
 | `no privileges were granted for "<database>"` / `"<schema>"` | The admin does not own the database or schema | Run as the database or schema owner. On Azure the admin usually owns the databases it created |
@@ -175,6 +175,8 @@ How to read the `via_role` column:
 
 Cluster and database rows cover the whole server. Schema, object, column and default privilege rows cover only the database you are connected to; run the script in each database. Privileges that come from predefined roles such as `pg_read_all_data` do not appear per object. They are listed once under `predefined_role`.
 
+The owner of a database is automatically a member of `pg_database_owner` in that database, although no `GRANT` shows it. The report lists this as `MEMBER (implicit: owner of this database)`, together with the privileges that come with it. Since PostgreSQL 15 this role owns schema `public`, so the database owner can create objects there.
+
 ---
 
 ## Tables: size, vacuum, analyze and wraparound
@@ -185,7 +187,7 @@ Cluster and database rows cover the whole server. Schema, object, column and def
 
 Lists the tables that autovacuum should have processed, or that need attention, with a `maintenance_suggestion`, the `reason` and a `suggested_command`.
 
-- Thresholds are computed the way autovacuum computes them: `threshold + scale_factor × reltuples`, using the table's own `autovacuum_*` settings when it has them.
+- Thresholds are computed the way autovacuum computes them: `threshold + scale_factor × reltuples`, using the table's own `autovacuum_*` settings when it has them. On PostgreSQL 18 the vacuum threshold is also capped by `autovacuum_vacuum_max_threshold` (default 100 million, `-1` turns the cap off).
 - A table is flagged when its dead tuples or changed rows exceed those thresholds, when it has 10% or more dead tuples and at least 10,000 of them, or when it has never been analyzed. "Never analyzed" means no analyze time and no statistics (`reltuples <= 0`), so a table whose timestamps were lost in a restart is not reported.
 - `CHECK_AUTOVACUUM_DISABLED` comes first: tables with `autovacuum_enabled = false` are never vacuumed or analyzed automatically.
 - Being over a threshold means autovacuum should already be working on the table. A table that stays in the list is a sign that autovacuum is falling behind or blocked.
@@ -200,7 +202,7 @@ Looks at planner statistics, which `vacuum_needed_tables.sql` covers only partly
 | `1-partitioned: ...` | A partitioned table without statistics of its own. Autovacuum analyzes the partitions but **never the partitioned table itself**, so queries over the whole table can be planned badly. Run `ANALYZE` on it manually, e.g. after large loads |
 | `2-hiç analiz edilmemiş (veri var)` | Has rows, has never been analyzed |
 | `3-satır var ama kolon istatistiği yok` | Has a row count, but no column statistics |
-| `4-bazı kolonların istatistiği eksik` | Some columns have no statistics. Columns with statistics turned off (`SET STATISTICS 0`) do not count |
+| `4-bazı kolonların istatistiği eksik` | Some columns have no statistics. Columns with statistics turned off (`SET STATISTICS 0`) and virtual generated columns (PostgreSQL 18), which never have statistics, do not count |
 | `5-eskimiş (autovacuum analyze eşiği aşıldı)` | Rows changed since the last analyze exceed autovacuum's analyze threshold (`threshold + scale_factor × reltuples`, with per-table settings) |
 | `6-hiç analiz edilmemiş (boş tablo, önemsiz)` | Never analyzed, but empty |
 | `7-zaman bilgisi yok ama istatistik mevcut ...` | Statistics exist, but the analyze timestamps are gone, usually after a restart or a statistics reset |
@@ -218,6 +220,8 @@ Two result sets.
 
 - **`autovacuum_freeze_max_age` / `autovacuum_multixact_freeze_max_age`** (default 200 million / 400 million). At 100%, autovacuum starts an aggressive anti-wraparound vacuum, even where autovacuum is disabled. Values well above 100% mean that vacuum cannot keep up or is blocked.
 - **The wraparound limit of 2^31.** Near it, PostgreSQL stops accepting new transactions until the database is vacuumed.
+
+Every database is listed, also those that do not accept connections, such as `template0` (`allows_connections` = `f`). They age like the others and count towards the server's limit. Autovacuum normally freezes them.
 
 **Per table:** the 50 oldest tables and materialized views across all schemas, system catalogs included. Each row shows:
 
@@ -270,7 +274,7 @@ Indexes the planner has not used since the statistics were last reset. Every ind
 | `scans`, `last_scan` | Index scans since the last statistics reset. `last_scan` needs PostgreSQL 16 or later and is empty before that |
 | `index_size`, `partitions` | For an index on a partitioned table: the sum over all partitions, and the number of partitions |
 | `table_writes` | Rows inserted, updated and deleted in the table over the same period: the cost the index adds |
-| `status` | `INVALID`: a `CREATE INDEX CONCURRENTLY` or `REINDEX CONCURRENTLY` that failed. It is never used for reads but is still updated on every write. Drop it and build it again if it is needed |
+| `status` | `INVALID`: a `CREATE INDEX CONCURRENTLY` or `REINDEX CONCURRENTLY` that failed. It is never used for reads but is still updated on every write. Drop it and build it again if it is needed.<br>`INVALID, may still be building`: a `CREATE INDEX`, `REINDEX` or `VACUUM` is running on the table right now, so the index may simply not be finished. No drop is suggested; run the script again when the command ends |
 | `protected_by` | `primary key`, `constraint` (UNIQUE, EXCLUDE, or the target of a foreign key), `replica identity` or `unique`. These enforce rules or are needed for logical replication even when no query reads them, so no drop is suggested |
 | `suggested_drop` | `DROP INDEX CONCURRENTLY`, or plain `DROP INDEX` for an index on a partitioned table, which takes a lock |
 | `stats_reset`, `server_started` | How long the counters have been collecting. Empty `stats_reset` means never reset |
@@ -281,6 +285,7 @@ Before you drop anything:
 - **Read replicas:** counters are per server. An index unused on the primary can be the one a read replica depends on; check there too.
 - **Partitioned tables:** the scans of all partitions are added up to judge the parent index. A partition index attached to a parent index cannot be dropped on its own, so it is never listed separately.
 
+### finding_duplicate_indexes.sql
 
 Finds indexes that are exact copies of another index on the same table, run in the current database. Two indexes count as duplicates only when all of these match: access method, columns in order, `INCLUDE` columns, operator classes, collations, sort options (`DESC`, `NULLS FIRST`), index expressions and the partial-index predicate. An index on `(a)` and one on `(a, b)` are not duplicates here, even though the second can often serve the first's queries; judge those by hand.
 
@@ -308,7 +313,7 @@ Before you drop anything:
 
 ### index_building_process_query.sql
 
-Progress of running `CREATE INDEX` and `REINDEX` commands, from `pg_stat_progress_create_index`. One row per command:
+Progress of running `CREATE INDEX` and `REINDEX` commands, from `pg_stat_progress_create_index`. One row per command, for all databases of the server. Names can only be looked up in the database you are connected to; for a command in another database `table_name` and `index_name` show `oid N in database X`.
 
 | Column | Meaning |
 |---|---|
@@ -563,6 +568,7 @@ Notes:
 
 - All databases of the server are summed together; the view's `db_id` column holds the database oid if you need to split them.
 - With the default 7-day retention, the oldest day is partial.
+
 ### compare_between_two_timeline_with_query_ids.sql
 
 Measures the effect of a change on specific queries, against the rest of the workload. It has two statements:
@@ -598,6 +604,7 @@ These scripts estimate how much space each table or B-tree index would need if i
 - **Indexes and deduplication:** B-tree indexes store repeated values once (PostgreSQL 13+). The script estimates the number of distinct keys from `n_distinct`. For an index on several columns it multiplies the columns' counts, which overestimates when the columns are related; such rows are marked in `note`. Unique indexes, indexes with `INCLUDE` columns and indexes on `numeric`, `jsonb`, float, array, composite or range columns are treated as not deduplicated.
 - **Empty estimate:** the estimate columns are `NULL` when the table has never been analyzed or a column has no statistics; `note` says which.
 - **Fresh statistics needed:** right after a large `DELETE`, before `ANALYZE` or autovacuum runs, the estimate still counts the deleted rows. In testing, a table with 75% of its rows deleted showed no bloat until it was analyzed. Run `ANALYZE` first.
+- **Virtual generated columns** (PostgreSQL 18) take no space on disk and are left out of the calculation.
 - **Not covered:** TOAST tables (only their size is shown) and indexes other than B-tree.
 
 ### bloat_measure.sql
@@ -631,6 +638,8 @@ This script lists everything that keeps the oldest visible transaction ID back, 
 This script lists what interrupted operations leave behind, with the command that removes each:
 
 - **Invalid indexes** named `_ccnew` come from an interrupted `REINDEX CONCURRENTLY`, including copies of TOAST indexes in `pg_toast`. Others come from a failed `CREATE INDEX CONCURRENTLY`. `still updated by every write` means the index is maintained on every write although no query uses it.
+- **Still running, not a leftover:** an index that is being built is invalid until the build ends. When a `CREATE INDEX`, `REINDEX` or `VACUUM` is running on the table, `cause` says `not a leftover yet` with the pid, and the advice is to wait and run the script again. Do not drop such an index.
+- **Indexes on partitioned tables:** the parent index stays invalid until every partition has a valid, attached index. Attach the missing ones (`partition_problems.sql` lists the partitions) or drop the parent index. An index that is already attached to a parent cannot be dropped on its own, so only `REINDEX` is suggested for it.
 - **`repack_trigger` and tables in the `repack` schema** are left when pg_repack is interrupted. Every write to the table is copied to the log table until they are removed, and pg_repack refuses to process the table again. The fix, `DROP EXTENSION pg_repack CASCADE; CREATE EXTENSION pg_repack;`, removes all pg_repack objects in the database. Do not run it while another pg_repack is working there.
 
 pg_repack itself skips a table that has an invalid index, prints only a warning and exits with code 0, so clean these up before repacking.
@@ -654,12 +663,14 @@ Settings are environment variables with defaults:
 | Variable | Default | |
 |---|---|---|
 | `BACKUP_ROOT` | `/backup/pg_dump` | Where the run directories go |
-| `RETENTION_DAYS` | `7` | Run directories older than this are removed, but only after a run with no errors |
+| `RETENTION_DAYS` | `7` | Run directories older than this are removed, but only after a run with no errors. Only directories named `YYYYMMDD_HHMMSS` that contain a `backup.log` are removed; anything else in `BACKUP_ROOT` is left alone |
 | `JOBS` | `4` | Parallel jobs per database |
 | `COMPRESS` | `zstd` | Passed to `--compress`. `pg_dump` before 16 accepts only `0`..`9`; the script stops if it gets anything else there, because `pg_dump` 14 silently wrote an uncompressed dump for `zstd` |
 | `PGHOST`, `PGPORT`, `PGUSER`, `PGDATABASE` | local socket, `5432`, `postgres`, `postgres` | Standard libpq variables |
 
 Exit codes: `0` all good; `1` at least one database or the roles failed, and old backups were kept; `2` the script could not start (no connection, bad `COMPRESS`, run directory already exists). Passwords come from `~/.pgpass`, never from the script.
+
+Only the user who runs the script can read the backups: directories are created with mode `700` and files with `600`. If another user copies them elsewhere, for example a backup agent, give that user access yourself. Backups made by an earlier version of the script keep their old permissions.
 
 A user that is not a superuser needs `pg_read_all_data` and, for every large object, `GRANT SELECT ON LARGE OBJECT`. Without the latter the dump of a database with large objects fails with `permission denied for large object`. `pg_read_all_data` also lets the user read the password hashes in `pg_authid`.
 
@@ -709,7 +720,7 @@ Lists regular tables of at least `min_size_mb` (`1024`), largest first. Size alo
 
 ### partition_overview.sql
 
-One row per partitioned table; sub-partitioned tables get their own row. `first_from` and `last_to` are filled only for `RANGE` partitioning on a single quoted value such as a date. `est_rows` comes from the last `ANALYZE` or `VACUUM` of each partition; partitions never analyzed count as zero.
+One row per partitioned table; sub-partitioned tables get their own row. `first_from` and `last_to` are filled only for `RANGE` partitioning on a single column, such as a date or a number. `MINVALUE` and `MAXVALUE` mean the range is open at that end. `est_rows` comes from the last `ANALYZE` or `VACUUM` of each partition; partitions never analyzed count as zero.
 
 ### partition_problems.sql
 
@@ -731,35 +742,36 @@ Prints the commands and changes nothing. Review the output, then run it. It cont
 - **`time_zone`** matters for `timestamptz` keys. Use the zone in which the existing bounds fall on midnight.
 - Partitions are created as separate tables and then attached, because `CREATE TABLE ... PARTITION OF` blocks reads and writes on the parent while it waits for its lock.
 - With a default partition, `ATTACH` locks and scans it, and fails if it holds rows of the new range.
-- Only `RANGE` partitioning on a single `date`, `timestamp` or `timestamptz` column is supported. For other tables the output is empty.
+- Only `RANGE` partitioning on a single `date`, `timestamp` or `timestamptz` column is supported. For other tables the output is empty. It is also empty when the last partition ends at `MAXVALUE`, because nothing can be added after it.
 
 ## Testing
 
-`general_dbcheck.sql`, `grant_default_privileges.sql` and `check_all_privs_of_user.sql` were tested on PostgreSQL 16.16 and 17.12 in Docker, on scenarios built to make every section return rows:
+`general_dbcheck.sql`, `grant_default_privileges.sql` and `check_all_privs_of_user.sql` were tested on PostgreSQL 16.16 and 17.12 in Docker, on scenarios built to make every section return rows. Later changes to them were tested on 14, 15, 17 and 18 (the health check on 14, 17 and 18):
 
-- **Health check:** large and partitioned tables, dead tuples, long open transactions, a blocked session and an inactive replication slot. Also WAL receivers connected over the Unix socket, and a standby built with `pg_basebackup` that has a cascaded receiver.
-- **Privilege report:** inherited memberships, `WITH INHERIT FALSE` and `NOINHERIT` roles, column grants, foreign tables, sequences, default privileges and predefined roles.
-- **Grant template:** run as a superuser and as a non-superuser, Azure-like admin.
+- **Health check:** short queries inside a transaction older than 5 minutes, next to short single queries that must not be listed. Also large and partitioned tables, dead tuples, long open transactions, a blocked session and an inactive replication slot. Also WAL receivers connected over the Unix socket, and a standby built with `pg_basebackup` that has a cascaded receiver.
+- **Privilege report:** inherited memberships, `WITH INHERIT FALSE` and `NOINHERIT` roles, column grants, foreign tables, sequences, default privileges and predefined roles. Also a database owner and a member of the owner role.
+- **Grant template:** run as a superuser and as a non-superuser, Azure-like admin. Without membership of the creator role, the suggested `GRANT` was run and the script then succeeded; the application user could write to a table created afterwards. A `NOINHERIT` admin is stopped on 17 and 18 and works on 14 and 15.
 - **Read-only login:** run as a superuser and as a non-superuser admin, run twice, password set with `\password`. Login checked over a password-authenticated (`scram-sha-256`) connection, with the right and a wrong password. Reads, writes and DDL tried, and the server log compared for both password methods.
-
-- **Vacuum, analyze and wraparound scripts:** tables with autovacuum disabled, a never-analyzed table, a partitioned table whose partitions alone were analyzed, a column with `SET STATISTICS 0`, and tables changed past the default and a per-table analyze threshold. Also a TOAST table and a temporary table held open by another session. The old and new versions were compared on the same data.
+- **Vacuum, analyze and wraparound scripts:** tables with autovacuum disabled, a never-analyzed table, a partitioned table whose partitions alone were analyzed, a column with `SET STATISTICS 0`, and tables changed past the default and a per-table analyze threshold. Also a TOAST table and a temporary table held open by another session. The old and new versions were compared on the same data. On PostgreSQL 18 also the maximum vacuum threshold, set on the server, on a table and turned off, and virtual generated columns.
 - **Duplicate indexes:** on PostgreSQL 14.x and 17.x, copies of plain, primary key, unique, expression, partial, partitioned and replica identity indexes, unique constraints, a foreign key target and a deferrable constraint. Also indexes that differ only in operator class, sort order, `INCLUDE` columns, access method or `NULLS NOT DISTINCT`. Every suggested `DROP` was run, and afterwards only the `MANUAL` row was left. A newer copy with more scans was kept over an older unused one.
 - **Unused indexes, table sizes, pg_stat_statements:** on PostgreSQL 14.x and 17.x, with unused plain and partitioned indexes, a used unique index, a replica identity index, an invalid index left by a failed `CREATE UNIQUE INDEX CONCURRENTLY`, a materialized view, and a statistics reset. Every suggested `DROP` was run. `pg_stat_statements_top.sql` got one query per profile, including a disk-reading sort (I/O-bound on both versions, which checks the PostgreSQL 17 column rename) and a query run with `track_io_timing` off.
 - **Streaming replication:** on PostgreSQL 17.x with a primary, a standby on a slot, `pg_receivewal` on the primary and a cascaded one on the standby, and an unused slot. Both scripts also ran on 14.x. Checked as a superuser, a `pg_monitor` member, a `pg_read_all_stats` member, a `NOINHERIT` member and a user with no privileges. Scenarios: replay paused with 61 MB of WAL waiting, the standby stopped, a synchronous standby, a promote, a new standby built from the promoted node (first with a missing slot, then fixed), and the old primary left alone.
-- **Index build progress:** sampled every second while a `CREATE INDEX CONCURRENTLY` on 6 million rows first waited on an open writing transaction and then ran through its build and validation phases.
+- **Index build progress:** sampled every second while a `CREATE INDEX CONCURRENTLY` on 6 million rows first waited on an open writing transaction and then ran through its build and validation phases. Also watched from another database.
 - **Bloat and space reclaim:** on PostgreSQL 17.12 with pg_repack 1.5.3, and all five scripts also on 14.x.
   - **Estimates:** checked against the real size after `VACUUM FULL` on tables with scattered and random deletes, fixed-width columns, nulls, `numeric` and `jsonb` columns, fillfactor 80, updated rows and a TOAST-heavy table. Indexes covered: primary keys, deduplicated single- and multi-column indexes, an expression index and an index with `INCLUDE` columns. Also a table never analyzed and one analyzed before a large `DELETE`.
   - **`bloat_measure.sql`:** both modes, before and after VACUUM, on a table with a GIN index. Run as a superuser, a `pg_stat_scan_tables` member and a user with neither.
   - **`vacuum_horizon_blockers.sql`:** idle and active sessions in `READ COMMITTED` and `REPEATABLE READ`, a prepared transaction, a logical slot and a physical slot with a stopped standby. Also standbys with `hot_standby_feedback` on a slot and without one. Each holder was also checked with `VACUUM (VERBOSE)` to see whether it really kept dead rows.
-  - **`reclaim_leftovers.sql`:** an interrupted `REINDEX TABLE CONCURRENTLY`, a failed `CREATE UNIQUE INDEX CONCURRENTLY` and a `pg_repack` killed with `kill -9`. Every suggested fix was run, and the script then returned no rows.
+  - **`reclaim_leftovers.sql`:** an interrupted `REINDEX TABLE CONCURRENTLY`, a failed `CREATE UNIQUE INDEX CONCURRENTLY` and a `pg_repack` killed with `kill -9`. Every suggested fix was run, and the script then returned no rows. On 14, 17 and 18, `reclaim_leftovers.sql` and `unused_indexes.sql` were also run while `CREATE INDEX CONCURRENTLY` and `REINDEX TABLE CONCURRENTLY` were working, and on a partitioned table whose parent index was incomplete.
 - **Backup and restore:** on PostgreSQL 17.12, and the three scripts also on 14.x.
-  - **`pg_dump_backup.sh`:** a normal run including a database name with a space, retention with backups 10 days old, a stopped server, a `pg_read_all_data` user with and without large object grants, `COMPRESS=zstd` and `COMPRESS=6` with `pg_dump` 14, and two runs in the same second. Each dump was restored and its row counts, sequence values, large objects and owners compared.
+  - **`pg_dump_backup.sh`:** a normal run including a database name with a space, retention with backups 10 days old, a stopped server, a `pg_read_all_data` user with and without large object grants, `COMPRESS=zstd` and `COMPRESS=6` with `pg_dump` 14, two runs in the same second, retention next to directories that are not backups, and reading the files as another operating system user (the last two on 14, 17 and 18). Each dump was restored and its row counts, sequence values, large objects and owners compared.
   - **`archive_status.sql`:** healthy archiving, an archive directory that could not be written while 2 million rows were inserted, and the recovery after the fix. Run as a superuser, a `pg_monitor` member and a user with neither.
   - **`recovery_status.sql`:** on a primary, during replay, paused at a recovery target, after `pg_wal_replay_resume()`, after a restart with the targets still set, and on a streaming standby with replay running and paused.
 - **Error guide:** every message in [problems/pg_errors_quick_guide.md](problems/pg_errors_quick_guide.md) was produced on PostgreSQL 17.12 in Docker, including a full tablespace disk, a full `pg_wal` disk with a server crash, a lost replication slot with its standby, standby query conflicts and a backend killed with `kill -9`. Each fix in the guide was applied and checked.
 - **Partitioning:** measured on PostgreSQL 17.12; every SQL block of the runbook was extracted from the file and run, as were the four scripts, also on 14.x, 16.x and 18.x. pg_partman was tested on 17.12 only.
   - **Conversions:** a 10-million-row table under a steady `pgbench` load of reads, inserts, updates and deletes. After the trigger-based conversion, row counts and hashes of both tables matched before the switch, and again afterwards with the reverse trigger. The rollback steps were run too.
   - **`partition_problems.sql`:** a database with every problem present at once, including quoted names, daily, integer, hash, list, expression and sub-partitioned tables.
-  - **`create_future_partitions.sql`:** monthly, daily and yearly steps on `timestamptz` and `date` keys, in UTC and `Europe/Istanbul`. The generated commands were run.
+  - **`create_future_partitions.sql`:** monthly, daily and yearly steps on `timestamptz` and `date` keys, in UTC and `Europe/Istanbul`. The generated commands were run. Also a table whose last partition ends at `MAXVALUE`.
+  - **`partition_overview.sql`:** date, timestamp, integer, negative, `numeric`, text, list and two-column keys, open-ended ranges and a table without partitions, on 14, 15, 17 and 18.
+- **Upgrade guide:** carried out from 15.20 to 18.7 on Rocky Linux 9 in a container. The `systemctl` steps and `postgresql-18-setup` were not tested, because the container has no systemd.
 
 The Query Store scripts were run against a table that mimics `qs_view`, not on Azure. `querystore_top_queries.sql` and `compare_between_two_timeline_with_query_ids.sql` were checked on 24 hours of mock data with one query per profile, a system query and a second database. Every total, rate and percentage matched the values computed by hand. The totals also matched the three scripts it replaces: `approx_cpu_calc.sql`, `cpu_disk_check.sql` and `cpu_check_with_tsi.sql`.

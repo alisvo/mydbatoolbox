@@ -328,6 +328,10 @@ Her çalışma `BACKUP_ROOT/YYYYMMDD_HHMMSS/` altına şunları yazar:
 | Large object okuma yetkisi olmayan kullanıcı | O veritabanı `ERROR`, exit 1, **eski yedekler silinmedi** |
 | PG14 `pg_dump` ile `COMPRESS=zstd` | Exit 2: `pg_dump 14 accepts only COMPRESS=0..9` (yoksa sessizce sıkıştırmasız dump alınırdı) |
 | Aynı saniyede ikinci çalışma | Exit 2, var olan dizine yazmadı |
+| Yedek dizininde başka klasörler de var | Yalnızca adı `YYYYMMDD_HHMMSS` olan ve içinde `backup.log` bulunan eski dizinler silindi |
+| Başka bir işletim sistemi kullanıcısı yedeği okumak istedi | İzin verilmedi |
+
+Yedekleri yalnızca script'i çalıştıran kullanıcı okuyabilir (dizinler `700`, dosyalar `600`). Yedekleri başka bir kullanıcı taşıyorsa, örneğin bir yedekleme ajanı, ona okuma iznini ayrıca verin. Script'in eski sürümüyle alınmış yedeklerin izinleri değişmez.
 
 Parolayı script'e yazmayın: yedek kullanıcısının ev dizinindeki `~/.pgpass` dosyasını (`chmod 600`) kullanın. Exit code'u izleyen bir zamanlayıcıdan (cron, systemd timer) çalıştırın; 0 dışındaki her değer kontrol gerektirir.
 

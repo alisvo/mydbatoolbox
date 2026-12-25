@@ -4,6 +4,14 @@ WITH params AS (
         true        AS only_droppable,
         NULL::text  AS schema_name
 ),
+busy AS (
+    SELECT DISTINCT l.relation
+    FROM pg_locks l
+    WHERE l.locktype = 'relation'
+      AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+      AND l.mode = 'ShareUpdateExclusiveLock'
+      AND l.granted
+),
 idx AS (
     SELECT
         s.indexrelid,
@@ -25,10 +33,12 @@ grouped AS (
         count(*)                                                       AS index_count,
         sum(t.n_tup_ins + t.n_tup_upd + t.n_tup_del)                   AS table_writes,
         bool_or(x.indisreplident)                                      AS any_replident,
-        bool_and(x.indisvalid)                                         AS all_valid
+        bool_and(x.indisvalid)                                         AS all_valid,
+        bool_or(NOT x.indisvalid AND b.relation IS NOT NULL)           AS maybe_building
     FROM idx i
     JOIN pg_index x ON x.indexrelid = i.indexrelid
     LEFT JOIN pg_stat_user_tables t ON t.relid = i.relid
+    LEFT JOIN busy b ON b.relation = i.relid
     GROUP BY i.root_oid
 ),
 info AS (
@@ -64,11 +74,12 @@ SELECT
     pg_size_pretty(i.size_bytes)                                       AS index_size,
     CASE WHEN i.index_relkind = 'I' THEN i.index_count END             AS partitions,
     i.table_writes,
-    CASE WHEN NOT i.is_valid THEN 'INVALID' END                        AS status,
+    CASE WHEN i.maybe_building THEN 'INVALID, may still be building'
+         WHEN NOT i.is_valid THEN 'INVALID' END                        AS status,
     i.protected_by,
     i.indexdef,
     CASE
-        WHEN i.protected_by IS NOT NULL THEN NULL
+        WHEN i.protected_by IS NOT NULL OR i.maybe_building THEN NULL
         WHEN i.index_relkind = 'I' THEN
             'DROP INDEX IF EXISTS ' || quote_ident(i.schema_name) || '.' || quote_ident(i.index_name) || ';'
         ELSE
