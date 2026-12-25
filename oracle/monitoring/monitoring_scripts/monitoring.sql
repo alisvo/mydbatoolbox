@@ -1,4 +1,4 @@
-DEFINE mon_version = "2.8.0"
+DEFINE mon_version = "2.9.0"
 
 SET TERMOUT ON
 SET TRIMSPOOL ON
@@ -16,6 +16,8 @@ DEFINE alert_crit_codes_primary = "312|313|321|27037"
 DEFINE alert_crit_text = "terminating the instance due to (ORA )?error"
 DEFINE alert_info_codes = "60|1555"
 DEFINE alert_info_text = "Checkpoint not complete|cannot allocate new log|Starting ORACLE instance|Shutting down ORACLE instance|terminating the instance|Instance terminated by"
+DEFINE asm_used_pct = 90
+DEFINE asm_ignore_groups = "NONE"
 DEFINE backup_on_role = "PRIMARY"
 DEFINE dg_daily_from = "'0800'"
 DEFINE dg_daily_to = "'0829'"
@@ -163,15 +165,17 @@ END;
 /
 PROMPT </pre></div>
 
-PROMPT <h3>ASM Usage - DATA and FRA (>90%)</h3>
-select NAME, STATE, TOTAL_MB, USABLE_FILE_MB,
-       100 - ROUND(USABLE_FILE_MB*100/TOTAL_MB) PCT_OF_TOTAL_USE,
+PROMPT <h3>ASM Disk Group Usage (>&asm_used_pct%)</h3>
+SELECT name, type, state, total_mb, free_mb, required_mirror_free_mb, usable_file_mb,
+       pct_used,
        'SEND_MAIL' mail_check
-  from v$asm_diskgroup
-where 100 - ROUND(USABLE_FILE_MB*100/TOTAL_MB) > 90
-  and NAME IN ('DATA','FRA')
-  and TRIM('&is_report_inst') = 'YES'
-order by 100 - ROUND(USABLE_FILE_MB*100/TOTAL_MB) desc;
+  FROM (SELECT name, type, state, total_mb, free_mb, required_mirror_free_mb, usable_file_mb,
+               ROUND((total_mb - free_mb) * 100 / NULLIF(total_mb - required_mirror_free_mb, 0), 1) pct_used
+          FROM v$asm_diskgroup)
+ WHERE pct_used > &asm_used_pct
+   AND INSTR(',' || UPPER(REPLACE('&asm_ignore_groups', ' ')) || ',', ',' || name || ',') = 0
+   AND TRIM('&is_report_inst') = 'YES'
+ ORDER BY pct_used DESC;
 
 PROMPT <h3>Recovery Area Usage (>90%)</h3>
 SELECT name,

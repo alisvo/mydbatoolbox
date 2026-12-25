@@ -52,7 +52,7 @@ ASM (`asm_pmon_`), MGMTDB (`mdb_pmon_`) and APX instances are not database insta
 | Check | Alerts when | Scope |
 |---|---|---|
 | 🗄️ Tablespace usage | A permanent tablespace is above **90%** of its maximum size (autoextend included). In a CDB every open PDB is covered and the report names the container | Database · primary / non-DG only (a physical standby has the same datafiles and is skipped with a note) |
-| 💽 ASM disk groups | `DATA` or `FRA` usable space is below **10%** | Database · ASM hosts |
+| 💽 ASM disk groups | Any disk group is more than **90%** full (`asm_used_pct`), see [ASM check](#asm-check) | Database · ASM hosts |
 | 📼 Recovery area (FRA) | Non-reclaimable usage is above **90%** of the limit | Database |
 | 🔄 RMAN backups | A backup job failed in the last hour (by end time); no DB backup (`DB FULL` / `DB INCR`) in **24 hours**; no archivelog backup in **5 hours** | Database · missing backups: only on the role in `backup_on_role` (PRIMARY by default) |
 | 🔒 Blocking sessions | A session has waited more than **300 seconds** on a blocker; the report lists the blocked sessions, the object and a ready `ALTER SYSTEM KILL SESSION` command | Database (all RAC instances) |
@@ -76,6 +76,18 @@ Every report header shows which instance runs the database-wide checks. On a sin
 > Install the crontab line on **every** RAC node. If the reporting instance's node does not run the script, the database-wide checks are not run at all.
 
 Blocking sessions whose blocker is a scheduler job (`(J%)` program) are shown as `DONT_MAIL`: visible in the report, but they do not trigger an email on their own.
+
+### ASM check
+
+Every disk group is checked, whatever its name is. The used percentage leaves out the space ASM must keep free to repair itself after a disk failure:
+
+```
+used % = (TOTAL_MB - FREE_MB) / (TOTAL_MB - REQUIRED_MIRROR_FREE_MB) * 100
+```
+
+With this formula, external, normal and high redundancy groups can be compared directly. 100% means `USABLE_FILE_MB` is 0: files may still grow, but ASM can no longer restore full mirroring if a disk fails. The value can therefore be above 100%.
+
+A disk group that is not mounted on the node has no size and is not reported here. To leave out a group that is nearly full on purpose, add its name to `asm_ignore_groups`, for example `"MGMT"` or `"MGMT,OLD_FRA"`.
 
 ### Alert log check
 
@@ -271,6 +283,8 @@ Set with `DEFINE` lines at the top of the script. Never put a comment on a `DEFI
 | `alert_crit_codes_primary` | `312\|313\|321\|27037` | ORA codes that mail on a primary only |
 | `alert_crit_text` | `terminating the instance due to (ORA )?error` | Regular expression on the message text that mails |
 | `alert_info_codes` / `alert_info_text` | `60\|1555` / see above | Informational codes and text |
+| `asm_used_pct` | `90` | ASM disk group usage limit in percent |
+| `asm_ignore_groups` | `"NONE"` | Disk groups left out of the ASM check, comma separated |
 | `backup_on_role` | `PRIMARY` | Role on which RMAN backups are taken; "no recent backup" is checked only there. Set to `PHYSICAL STANDBY` when backups run on the standby, because their records exist only in the standby's controlfile |
 
 ---

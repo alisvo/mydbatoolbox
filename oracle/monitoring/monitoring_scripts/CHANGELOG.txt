@@ -4,6 +4,17 @@ Newest first. The current release number is DEFINE mon_version in monitoring.sql
 on every change, bump it and add the change at the top of this file.
 Releases before 2.4.1 were not recorded in this repository.
 
+2.9.0  2026-12-25
+       * ASM check covers every disk group, not only DATA and FRA. Groups that
+         are full on purpose can be left out with DEFINE asm_ignore_groups.
+       * ASM used % takes redundancy into account. The old calculation compared
+         mirrored free space (USABLE_FILE_MB) with raw space (TOTAL_MB), so a
+         normal redundancy group at 65% was shown as 88%.
+       * A disk group with TOTAL_MB = 0 (not mounted) no longer divides by zero.
+       + The limit is DEFINE asm_used_pct (90).
+       + Tested on a two-node 19c RAC with normal and external redundancy
+         groups; full, over-full and unmounted groups with simulated rows.
+
 2.8.0  2026-12-06
        + Host checks, without an argument only:
            - Instance down: every /etc/oratab entry flagged :Y must have a
