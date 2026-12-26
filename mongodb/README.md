@@ -12,6 +12,8 @@ Scriptlerin içinde açıklama satırı yoktur. Ne yaptıkları, nasıl çalış
 | O anda ne çalıştığını ve neyi beklediğini görmek | [performance/what_is_running.js](performance/what_is_running.js) |
 | Yavaş sorguyu bulmak, doğru index'i seçmek | [performance/index_guide.md](performance/index_guide.md) |
 | Eksik ve gereksiz index'leri listelemek | [performance/index_review.js](performance/index_review.js) |
+| Disk neden doldu, yer nasıl geri alınır | [storage/disk_space_guide.md](storage/disk_space_guide.md) |
+| Yeri kaplayanları ve geri alınabilecek alanı listelemek | [storage/space_review.js](storage/space_review.js) |
 | Yedek almak, geri yüklemek, silinen veriyi geri getirmek | [backup/backup_restore_runbook.md](backup/backup_restore_runbook.md) |
 | 7.0'dan 8.0'a yükseltmek ve gerekirse geri dönmek | [upgrade/upgrade_7_to_8_runbook.md](upgrade/upgrade_7_to_8_runbook.md) |
 
@@ -138,6 +140,34 @@ mongosh "mongodb://monitor@mongo1/?authSource=admin" --quiet --file index_review
 
 ---
 
+## space_review.js
+
+Diskteki yeri neyin kapladığını ve ne kadarının geri alınabileceğini gösterir. **Her üyede** ayrı çalıştırın; dosya boyutları üyeden üyeye değişir.
+
+```bash
+mongosh "mongodb://monitor@mongo1/?authSource=admin" --quiet --file space_review.js
+```
+
+`clusterMonitor` ve `readAnyDatabase` rolleri gerekir. Yoksa durur ve `2` koduyla çıkar.
+
+1. Veri diski: dolu ve boş yer, veritabanlarının toplamı, aynı diskteki diğer her şey, koleksiyonların içindeki boş yer
+2. Boyutlarına göre veritabanları
+3. Oplog: sınırı ve şu anki boyutu
+4. En büyük koleksiyonlar. `data` sıkıştırılmamış veridir, `file` diskteki dosyadır
+5. İçinde çok boş yer olan koleksiyonlar. `reusable` hem verinin hem index'lerin boş yeridir
+6. Eski belgeleri kendiliğinden silen koleksiyonlar (TTL)
+7. 5. bölüm için hazır `compact` komutları. Script bunları çalıştırmaz
+
+Büyük bir silmeden hemen sonra `reusable` düşük görünebilir. Yer birkaç dakika içinde ortaya çıkar.
+
+| Sabit | Varsayılan | Açıklama |
+|---|---|---|
+| `DISK_WARN_PCT` | `80` | Disk bu yüzdeyi geçince uyarır |
+| `MIN_REUSABLE_MB` / `MIN_REUSABLE_PCT` | `100` / `20` | 5. bölüme girmek için ikisi de aşılmalıdır |
+| `TOP_N` / `MAX_COLLECTIONS` | `20` / `5000` | Listelerdeki satır sayısı ve okunan koleksiyon sayısı |
+
+---
+
 ## Yedekleme scriptleri
 
 Replica set (tek üyeli de olabilir), MongoDB Database Tools, `gzip` ve `flock` gerekir. Ayrı bir yedek sunucusunda çalıştırın.
@@ -205,6 +235,7 @@ MongoDB 7.0.50 ve 8.0.40 (Community, Rocky Linux 9 üzerinde `mongodb-org` paket
 | `health_check.js` | Birincil, ikincil, tek sunucu, `RECOVERING` durumundaki üye ve giriş yapmadan. Oluşturulan sorunlar: gecikme, ulaşılamayan üye, çok geride kalan üye, birincilin olmaması, yedek üye kalmaması, çift oy sayısı, kısa oplog, uzun sorgu, boşta duran transaction, geride kalan özellik uyumluluk sürümü | Bağlantı, önbellek, disk, kuyruk ve `w: 1` uyarıları |
 | `what_is_running.js` | Her sorun oluşturularak: index oluşturmayı ve bütün yazmaları durduran boş transaction, `fsyncLock`, ikincilleri bekleyen yazmalar, akış denetimi, yük altında index'siz sorgular, bilet bekleme (yalnızca 8.0'da görüldü), bir üye kapalıyken index oluşturma, yazma çakışmaları | Önbellek ve bağlantı sınırı satırları |
 | `index_review.js` | Her iki sürümde birincil ve ikincilde: kullanılmayan, gereksiz, ters yönlü, partial, unique, TTL, text ve collation index'leri, alışılmadık koleksiyon adı, eksik rol, giriş yapmadan | |
+| `space_review.js` | Her iki sürümde birincil ve ikincilde, büyük bir silmeden sonra, diski dolmuş bir sunucuda, eksik rolle ve giriş yapmadan | |
 | Yedekleme scriptleri | Database Tools 100.20.1 ile sürekli yazma altında; yanlış parola, eksik rol, dolu disk, yarım arşiv, aynı anda iki çalışma, oplog boşluğu, eksik oplog dosyası, tek sunucu, cron | Disk ve sanal makine snapshot'ları |
 | Runbook'lar | Her senaryo, doküman tek bir sürüm belirtmedikçe iki sürümde de uygulandı. İndex rehberindeki süreler 300.000 belgelik bir koleksiyondandır | |
 
