@@ -117,7 +117,7 @@ chmod +x /usr/local/bin/mongodump_backup.sh /usr/local/bin/oplog_backup.sh /usr/
 | `oplog_backup.sh` | Son çalışmasından beri oluşan oplog kayıtlarını arşivler |
 | `oplog_collect.sh` | Geri dönüşte gereken oplog dosyalarını seçip birleştirir |
 
-Ayarları [README](../README.md#backup-scripts) dosyasındadır.
+Ayarları [README](../README.md#yedekleme-scriptleri) dosyasındadır.
 
 ### 1.4 İlk çalıştırma
 

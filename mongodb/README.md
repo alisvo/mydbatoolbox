@@ -1,183 +1,213 @@
-# MongoDB scripts
+# MongoDB scriptleri ve dokümanları
 
-The scripts carry no comments; this file explains what they do, how to run them and why they are written the way they are.
+Scriptlerin içinde açıklama satırı yoktur. Ne yaptıkları, nasıl çalıştırıldıkları ve neden böyle yazıldıkları bu dosyada anlatılır.
 
-| File | Purpose |
+### Ne yapmak istiyorsunuz?
+
+| İhtiyacınız | Dosya |
 |---|---|
-| [monitoring/health_check.js](monitoring/health_check.js) | Read-only health check of one server and its replica set, with a list of findings at the top |
-| [replication/replica_set_runbook.md](replication/replica_set_runbook.md) | Runbook (in Turkish): installing a three-member replica set, planned maintenance, primary crash and rollback, adding and removing members, stale members, oplog size, loss of majority, application settings |
-| [performance/what_is_running.js](performance/what_is_running.js) | Watches the running operations for ten seconds and says what the server is busy with or waiting for |
-| [performance/slow_or_hung_runbook.md](performance/slow_or_hung_runbook.md) | Runbook (in Turkish): first response when MongoDB is slow or hung: lock chains, forgotten `fsyncLock`, waiting for secondaries, collection scans, index builds that never finish, write conflicts, connection limit, ending operations safely |
-| [performance/index_review.js](performance/index_review.js) | Collections that are read from start to end, indexes that are not used or that a longer index can replace |
-| [performance/index_guide.md](performance/index_guide.md) | Guide (in Turkish): finding slow queries, reading `explain`, choosing the order of the fields, why an index does not help, creating and removing indexes safely |
-| [backup/mongodump_backup.sh](backup/mongodump_backup.sh) | Full backup with `mongodump`, checks the archive and removes old backups only after a successful run |
-| [backup/oplog_backup.sh](backup/oplog_backup.sh) | Archives the oplog entries written since its last run, for point-in-time recovery |
-| [backup/oplog_collect.sh](backup/oplog_collect.sh) | Selects and joins the archived oplog files needed after a full backup, and stops at a gap |
-| [backup/backup_restore_runbook.md](backup/backup_restore_runbook.md) | Runbook (in Turkish): setting up backups, restoring one collection, bringing back dropped data to the moment before the drop, rebuilding a lost replica set, file copies, restore drills |
+| Sunucunun ve replica set'in sağlığına bakmak | [monitoring/health_check.js](monitoring/health_check.js) |
+| Replica set kurmak, bakım yapmak, çöken üyeyi toparlamak | [replication/replica_set_runbook.md](replication/replica_set_runbook.md) |
+| 🔴 MongoDB şu an yavaş ya da takıldı | [performance/slow_or_hung_runbook.md](performance/slow_or_hung_runbook.md) |
+| O anda ne çalıştığını ve neyi beklediğini görmek | [performance/what_is_running.js](performance/what_is_running.js) |
+| Yavaş sorguyu bulmak, doğru index'i seçmek | [performance/index_guide.md](performance/index_guide.md) |
+| Eksik ve gereksiz index'leri listelemek | [performance/index_review.js](performance/index_review.js) |
+| Yedek almak, geri yüklemek, silinen veriyi geri getirmek | [backup/backup_restore_runbook.md](backup/backup_restore_runbook.md) |
+| 7.0'dan 8.0'a yükseltmek ve gerekirse geri dönmek | [upgrade/upgrade_7_to_8_runbook.md](upgrade/upgrade_7_to_8_runbook.md) |
+
+Yedekleme üç scriptten oluşur:
+
+| Script | Görevi |
+|---|---|
+| [backup/mongodump_backup.sh](backup/mongodump_backup.sh) | `mongodump` ile tam yedek alır, arşivi kontrol eder, eski yedekleri yalnızca başarılı bir çalışmadan sonra siler |
+| [backup/oplog_backup.sh](backup/oplog_backup.sh) | Son çalışmasından beri yazılan oplog kayıtlarını saklar. Belirli bir ana dönmek için gerekir |
+| [backup/oplog_collect.sh](backup/oplog_collect.sh) | Tam yedekten sonra gereken oplog dosyalarını seçip birleştirir, arada boşluk varsa durur |
 
 ---
 
-## health_check.js
+## İzleme kullanıcısı
 
-Runs in `mongosh` and only reads. It works on a primary, a secondary and a standalone server.
-
-```bash
-mongosh "mongodb://monitor@mongo1/?authSource=admin" --quiet --file health_check.js
-```
-
-`mongosh` asks for the password. Connect to **one server**, not to the whole replica set: sections 1 and 3 to 9 describe the server you are connected to. Section 2 shows all members from any of them. Run it on every member to see each oplog, disk and cache.
-
-### Privileges
+`.js` scriptleri yalnızca okur ve aynı kullanıcıyla çalışır. Birincilde bir kez oluşturun:
 
 ```js
 db.getSiblingDB("admin").createUser({ user: "monitor", pwd: passwordPrompt(), roles: ["clusterMonitor", "readAnyDatabase"] })
 ```
 
-With `clusterMonitor` alone everything works except section 8 (largest collections), which is then reported as not readable.
+Scriptleri `mongosh` ile çalıştırırsınız, parolayı o sorar. Adrese bütün replica set'i değil **tek bir sunucuyu** yazın; sonuçların çoğu bağlandığınız sunucuya aittir.
 
-### Sections
+---
 
-1. Server: version, feature compatibility version, role, uptime
-2. Replica set members: state, lag, priority, votes, hidden, delay, sync source; how many voting members can still be lost
-3. Oplog and write concern: size, usage, the time it covers, default write concern
-4. Connections: usage of the limit, top five clients by address and application name
-5. Memory and queues: WiredTiger cache, waiting operations, free read and write tickets
-6. Long operations and transactions, including transactions that are open but idle. The `opid` can be passed to `db.killOp()`; an idle transaction has none
-7. Data disk usage and databases by size
-8. Largest collections: documents, data, size on disk, reusable space, indexes
-9. Startup warnings of the server
+## health_check.js
 
-### Thresholds
+Bir sunucunun ve replica set'inin genel sağlığını gösterir. Bulduğu sorunları en üste yazar. Birincilde, ikincilde ve replica set olmayan tek sunucuda çalışır.
 
-Constants at the top of the file:
+```bash
+mongosh "mongodb://monitor@mongo1/?authSource=admin" --quiet --file health_check.js
+```
 
-| Constant | Default | Finding |
+Bölüm 2 bütün üyeleri gösterir. Bölüm 1 ve 3-9 yalnızca bağlandığınız sunucuyu anlatır; bu yüzden her üyede ayrı çalıştırın.
+
+Kullanıcıda yalnızca `clusterMonitor` rolü varsa 8. bölüm dışında her şey çalışır; o bölüm "okunamadı" diye bildirilir.
+
+### Bölümler
+
+1. Sunucu: sürüm, özellik uyumluluk sürümü, rolü, ne kadar süredir açık olduğu
+2. Replica set üyeleri: durum, gecikme, öncelik, oy, gizli ve gecikmeli üyeler, kimden kopyaladıkları. Kaç üyenin daha kaybedilebileceği
+3. Oplog ve write concern: boyut, doluluk, kapsadığı süre, varsayılan write concern
+4. Bağlantılar: sınırın ne kadarının dolduğu, en çok bağlantı açan beş istemci ve uygulama
+5. Bellek ve kuyruklar: WiredTiger önbelleği, bekleyen işlemler, boştaki okuma ve yazma biletleri
+6. Uzun süren işlemler ve transaction'lar, açık kalmış ama boşta duranlar dahil. `opid` değeri `db.killOp()` ile kullanılabilir; boşta duran transaction'ın `opid`'si yoktur
+7. Veri diskinin doluluğu ve boyutlarına göre veritabanları
+8. En büyük koleksiyonlar: belge sayısı, veri, diskteki boyut, yeniden kullanılabilir boş yer, index'ler
+9. Sunucunun açılış uyarıları
+
+### Eşikler
+
+Dosyanın başındaki sabitlerdir, kendinize göre değiştirebilirsiniz:
+
+| Sabit | Varsayılan | Ne zaman uyarır? |
 |---|---|---|
-| `LAG_WARN_SEC` | `30` | A secondary is further behind. The configured delay of a delayed member is subtracted first |
-| `OPLOG_MIN_HOURS` | `24` | The oplog covers less time. Not evaluated while the oplog is less than 5% full, because the estimate would mean nothing |
-| `CONNECTIONS_WARN_PCT` | `80` | Share of the connection limit in use |
-| `CACHE_USED_WARN_PCT` / `CACHE_DIRTY_WARN_PCT` | `95` / `20` | At these levels WiredTiger makes the operations themselves free memory, so they slow down |
-| `DISK_WARN_PCT` | `85` | Data disk usage; from 95% it is critical |
-| `LONG_OP_SEC` | `60` | Running operations of clients |
-| `LONG_TRANSACTION_SEC` | `30` | Open transactions. Lower than the previous one because the server aborts transactions after 60 seconds by default |
-| `TOP_N` / `MAX_COLLECTIONS` | `10` / `2000` | Rows per list, and the number of collections read for section 8 |
+| `LAG_WARN_SEC` | `30` | İkincil bundan fazla gerideyse. Bilerek geciktirilen üyede ayarlı gecikme önce düşülür |
+| `OPLOG_MIN_HOURS` | `24` | Oplog daha kısa bir süreyi kapsıyorsa. Oplog'un %5'i bile dolmamışsa bakılmaz, çünkü tahmin anlamsız olur |
+| `CONNECTIONS_WARN_PCT` | `80` | Bağlantı sınırının bu yüzdesi dolduysa |
+| `CACHE_USED_WARN_PCT` / `CACHE_DIRTY_WARN_PCT` | `95` / `20` | Bu düzeylerde bellek boşaltma işini işlemlerin kendisi yapar ve yavaşlarlar |
+| `DISK_WARN_PCT` | `85` | Veri diski. %95'ten sonra kritik sayılır |
+| `LONG_OP_SEC` | `60` | İstemcilerin çalışan işlemleri |
+| `LONG_TRANSACTION_SEC` | `30` | Açık transaction'lar. Sunucu bunları 60 saniyede kendisi iptal ettiği için eşik daha düşüktür |
+| `TOP_N` / `MAX_COLLECTIONS` | `10` / `2000` | Listelerdeki satır sayısı ve 8. bölüm için okunan koleksiyon sayısı |
 
-It also reports: no primary, unreachable members, members in an unexpected state, no spare voting member, an even number of votes, a default write concern of `w: 1`, a feature compatibility version behind the server version, and queued operations.
+Şunları da bildirir: birincilin olmaması, ulaşılamayan ya da beklenmeyen durumdaki üyeler, yedek oy veren üye kalmaması, çift oy sayısı, varsayılan write concern'ün `w: 1` olması, özellik uyumluluk sürümünün sunucu sürümünden geride kalması ve kuyrukta bekleyen işlemler.
 
-### Exit codes
+### Çıkış kodları
 
-| Code | Meaning |
+| Kod | Anlamı |
 |---|---|
-| `0` | No findings |
-| `1` | At least one warning. `mongosh` itself also returns 1 when it cannot connect or log in |
-| `2` | At least one critical finding, or the user has no permission |
+| `0` | Sorun yok |
+| `1` | En az bir uyarı var. `mongosh` bağlanamadığında ya da giriş yapamadığında da 1 döndürür |
+| `2` | En az bir kritik sorun var ya da kullanıcının yetkisi yok |
 
 ---
 
 ## what_is_running.js
 
-For the moment when something is wrong. Run it on the server with the problem, usually the primary:
+Bir şeyler ters gittiği an içindir. Sorunlu sunucuda, genellikle birincilde çalıştırın:
 
 ```bash
 mongosh "mongodb://monitor@mongo1/?authSource=admin" --quiet --file what_is_running.js
 ```
 
-It only reads and needs the role `clusterMonitor`. Ending an operation needs more, for example `hostManager`; the script prints the command but never runs it.
+`clusterMonitor` rolü yeter. Bir işlemi sonlandırmak daha fazla yetki ister, örneğin `hostManager`. Script sonlandırma komutunu yazar ama **hiçbir zaman çalıştırmaz**.
 
-It looks at the running operations every half second for `SAMPLE_SEC` seconds (default `10`) and compares the server counters before and after. Output:
+`SAMPLE_SEC` saniye (varsayılan `10`) boyunca yarım saniyede bir çalışan işlemlere bakar, sunucu sayaçlarını da önce ve sonra karşılaştırır. Çıktısı:
 
-- **Verdict**: what is stuck and which section shows it
-1. Load during the sample: operations per second and average latency, connections, lock queue, tickets, cache, write conflicts, lag of the secondaries
-2. What the active operations do, grouped by operation, collection, plan, wait and query shape. `average_active` is the average number running at the same time, so the top row takes the most time. Values in the shape are replaced by `?`
-3. Who blocks whom: from `lockInfo`, the operation or transaction at the start of the chain, not the ones that wait in between
-4. Longest running operations with their `opid`
-5. Open transactions, with a ready `killSessions` command for each
+- **Verdict** (teşhis): neyin takıldığı ve hangi bölüme bakılacağı
+1. O süredeki yük: saniyedeki işlem sayısı ve ortalama süre, bağlantılar, kilit kuyruğu, biletler, önbellek, yazma çakışmaları, ikincillerin gecikmesi
+2. Çalışan işlemlerin ne yaptığı; işlem, koleksiyon, plan, bekleme ve sorgu şekline göre gruplanır. `average_active` aynı anda ortalama kaç tane çalıştığıdır, yani en üstteki satır en çok zamanı alır. Değerlerin yerinde `?` görünür
+3. Kimin kimi beklettiği: aradaki bekleyenler değil, zincirin **başındaki** işlem ya da transaction
+4. En uzun süredir çalışan işlemler ve `opid` değerleri
+5. Açık transaction'lar ve her biri için hazır `killSessions` komutu
 
-The thresholds are constants at the top. Operations shorter than half a second can be missed in section 2; section 1 counts all of them.
+Eşikler dosyanın başındaki sabitlerdir. Yarım saniyeden kısa işlemler 2. bölümde görünmeyebilir; 1. bölüm hepsini sayar.
 
 ---
 
 ## index_review.js
 
-Read-only. Run it on **every member**: the usage counters belong to one member, and reads sent to secondaries are counted only there.
+Eksik ve gereksiz index'leri gösterir. **Her üyede** ayrı çalıştırın: kullanım sayaçları üyeye özeldir, ikincile giden okumalar yalnızca orada sayılır.
 
 ```bash
 mongosh "mongodb://monitor@mongo1/?authSource=admin" --quiet --file index_review.js
 ```
 
-It needs the roles `clusterMonitor` and `readAnyDatabase`; without them it stops with exit code `2`.
+`clusterMonitor` ve `readAnyDatabase` rolleri gerekir. Yoksa durur ve `2` koduyla çıkar.
 
-1. Collections read from start to end, ordered by scans times documents
-2. Indexes not used on this member. `days_counted` is the age of the counter; it starts again after a restart and after hiding or unhiding the index
-3. Indexes that a longer index can replace, for example `{ a: 1 }` next to `{ a: 1, b: 1 }`. Unique, partial, sparse, TTL, collation, text and hidden indexes are never compared
-4. Collections with many indexes
-5. Largest indexes
-6. Ready `hideIndex` commands for the candidates. The script never runs them. Unique and TTL indexes are left out, because they do a job even when no query reads them. An index that section 3 names as a replacement is left out as well, so running all the commands never removes both
+1. Baştan sona okunan koleksiyonlar; okuma sayısı ile belge sayısının çarpımına göre sıralıdır
+2. Bu üyede kullanılmayan index'ler. `days_counted` sayacın yaşıdır; sunucu yeniden başlayınca ve index gizlenip açılınca sıfırlanır
+3. Daha uzun bir index'in yerini tutabileceği index'ler, örneğin `{ a: 1, b: 1 }` varken `{ a: 1 }`. Unique, partial, sparse, TTL, collation, text ve gizli index'ler karşılaştırılmaz
+4. Çok sayıda index'i olan koleksiyonlar
+5. En büyük index'ler
+6. Adaylar için hazır `hideIndex` komutları. Script bunları çalıştırmaz. Unique ve TTL index'ler listeye girmez, çünkü hiçbir sorgu okumasa da görevleri vardır. 3. bölümde "yerini tutan" olarak gösterilen index de girmez; böylece bütün komutları çalıştırsanız bile ikisini birden kaybetmezsiniz
 
-| Constant | Default | |
+| Sabit | Varsayılan | Açıklama |
 |---|---|---|
-| `DATABASES` | `[]` | Limit the review to these databases; empty means all |
-| `MIN_DAYS_OF_STATISTICS` | `7` | Warns when a counter is younger |
-| `MANY_INDEXES` | `10` | Section 4 |
-| `MIN_DOCUMENTS_FOR_SCANS` | `1000` | Smaller collections are left out of section 1; reading them whole is normal |
-| `TOP_N` / `MAX_COLLECTIONS` | `20` / `2000` | Rows per list, and the number of collections read |
+| `DATABASES` | `[]` | Yalnızca bu veritabanlarına bakar. Boşsa hepsi |
+| `MIN_DAYS_OF_STATISTICS` | `7` | Sayaç bundan yeniyse uyarır |
+| `MANY_INDEXES` | `10` | 4. bölümün sınırı |
+| `MIN_DOCUMENTS_FOR_SCANS` | `1000` | Daha küçük koleksiyonlar 1. bölüme girmez; onları baştan sona okumak normaldir |
+| `TOP_N` / `MAX_COLLECTIONS` | `20` / `2000` | Listelerdeki satır sayısı ve okunan koleksiyon sayısı |
 
 ---
 
-## Backup scripts
+## Yedekleme scriptleri
 
-They need a replica set (one member is enough), the MongoDB Database Tools, `gzip` and `flock`. Run them on a separate backup server. The connection comes from a file in the format of the `--config` option of `mongodump`, so the password never appears in the process list:
+Replica set (tek üyeli de olabilir), MongoDB Database Tools, `gzip` ve `flock` gerekir. Ayrı bir yedek sunucusunda çalıştırın.
+
+Bağlantı bilgisi, `mongodump`'ın `--config` seçeneğinin biçimindeki bir dosyadan okunur. Böylece parola çalışan işlemler listesinde görünmez:
 
 ```yaml
-uri: mongodb://backup:PASSWORD@mongo1,mongo2,mongo3/?replicaSet=rs0&authSource=admin&readPreference=secondaryPreferred&readConcernLevel=majority
+uri: mongodb://backup:PAROLA@mongo1,mongo2,mongo3/?replicaSet=rs0&authSource=admin&readPreference=secondaryPreferred&readConcernLevel=majority
 ```
 
-The user needs the role `backup`. Protect the file with mode `600`. All output is readable only by the user who runs the scripts, because it contains the data and the password hashes.
+Kullanıcıya `backup` rolü gerekir. Dosyanın iznini `600` yapın. Bütün çıktıları yalnızca scripti çalıştıran kullanıcı okuyabilir, çünkü içlerinde veri ve parola özetleri vardır.
 
 ### mongodump_backup.sh
 
-Writes `BACKUP_ROOT/YYYYMMDD_HHMMSS/` with `dump.archive.gz`, `backup.log`, and an empty `BACKUP_OK` when everything succeeded. The archive is checked with `gzip -t`, which finds a truncated or damaged file; it does not replace a restore test.
+`BACKUP_ROOT/YYYYMMDD_HHMMSS/` dizinine `dump.archive.gz` ve `backup.log` yazar. Her şey başarılıysa boş bir `BACKUP_OK` dosyası da oluşturur. Arşivi `gzip -t` ile kontrol eder. Bu, yarım kalmış ya da bozuk dosyayı bulur ama geri yükleme testinin yerini tutmaz.
 
-| Variable | Default | |
+| Değişken | Varsayılan | Açıklama |
 |---|---|---|
-| `CONFIG` | `/etc/mongodump.yaml` | Connection file |
-| `BACKUP_ROOT` | `/backup/mongodump` | Where the run directories go |
-| `RETENTION_DAYS` | `7` | Older run directories are removed, only after a successful run. Anything not named `YYYYMMDD_HHMMSS` or without a `backup.log` is left alone |
-| `JOBS` | `4` | Collections dumped in parallel |
-| `OPLOG` | `1` | Adds `--oplog`, so all collections belong to the same moment. Set `0` for a standalone server, which has no oplog |
+| `CONFIG` | `/etc/mongodump.yaml` | Bağlantı dosyası |
+| `BACKUP_ROOT` | `/backup/mongodump` | Yedek dizinlerinin yeri |
+| `RETENTION_DAYS` | `7` | Daha eski yedekler, yalnızca başarılı bir çalışmadan sonra silinir. Adı `YYYYMMDD_HHMMSS` olmayan ya da içinde `backup.log` bulunmayan dizinlere dokunmaz |
+| `JOBS` | `4` | Aynı anda yedeklenen koleksiyon sayısı |
+| `OPLOG` | `1` | `--oplog` ekler, böylece bütün koleksiyonlar aynı ana ait olur. Oplog'u olmayan tek sunucu için `0` yapın |
 
 ### oplog_backup.sh
 
-Writes files named `<first>__<last>.bson.gz` to `OPLOG_ROOT`; the names are the oplog timestamps. Each run starts with the last entry of the previous one. If the server no longer has that entry, some entries were lost: the script reports a gap, still saves what is there, and returns 1. The first run takes the last 60 seconds, so run it **before** the first full backup.
+`OPLOG_ROOT` dizinine `<ilk>__<son>.bson.gz` adlı dosyalar yazar; adlar oplog zaman damgalarıdır. Her çalışma bir öncekinin son kaydından başlar.
 
-| Variable | Default | |
+Sunucuda o kayıt artık yoksa arada kayıp vardır. Script bunu bildirir, kalanları yine de saklar ve `1` döndürür. İlk çalışma son 60 saniyeyi alır; bu yüzden onu ilk tam yedekten **önce** çalıştırın.
+
+| Değişken | Varsayılan | Açıklama |
 |---|---|---|
-| `CONFIG` | `/etc/mongodump.yaml` | Connection file |
-| `OPLOG_ROOT` | `/backup/oplog` | Archive, state file `last_timestamp` and log |
-| `RETENTION_DAYS` | `8` | Keep it longer than the full backups |
+| `CONFIG` | `/etc/mongodump.yaml` | Bağlantı dosyası |
+| `OPLOG_ROOT` | `/backup/oplog` | Arşiv, `last_timestamp` durum dosyası ve log |
+| `RETENTION_DAYS` | `8` | Tam yedeklerden daha uzun tutun |
 
 ### oplog_collect.sh
 
 ```bash
-oplog_collect.sh <full backup directory> <output directory>
+oplog_collect.sh <tam yedek dizini> <çıktı dizini>
 ```
 
-Reads the start time of the full backup, takes the oplog files from there on, removes the entry that neighbouring files share, and writes `oplog.bson` plus the directory `empty`, which `mongorestore` needs as an argument. It starts `MARGIN_SECONDS` (default `600`) earlier, in case the full backup was read from a secondary that was behind. Applying the same entries twice is harmless. Raise the margin if your secondaries lag more than that.
+Tam yedeğin başlangıç zamanını okur ve oradan sonraki oplog dosyalarını alır. Komşu dosyalarda tekrar eden kaydı atar, `oplog.bson` dosyasını ve `mongorestore`'un istediği `empty` dizinini oluşturur.
 
-Exit codes of all three: `0` success, `1` the backup failed or has a gap, `2` the script could not start.
+Tam yedek geride kalan bir ikincilden alınmış olabilir. Bu yüzden `MARGIN_SECONDS` (varsayılan `600`) kadar erken başlar. Aynı kayıtları iki kez uygulamanın zararı yoktur. İkincilleriniz daha fazla geri kalıyorsa bu süreyi artırın.
+
+### Çıkış kodları
+
+Üç script için de aynıdır:
+
+| Kod | Anlamı |
+|---|---|
+| `0` | Başarılı |
+| `1` | Yedek başarısız ya da arada boşluk var |
+| `2` | Script başlayamadı |
 
 ---
 
-## Testing
+## Nasıl test edildi?
 
-Tested on MongoDB 7.0.50 and 8.0.40 (Community, `mongodb-org` packages on Rocky Linux 9, `mongosh` 2.14.4) with three-member replica sets and authentication.
+MongoDB 7.0.50 ve 8.0.40 (Community, Rocky Linux 9 üzerinde `mongodb-org` paketleri, `mongosh` 2.14.4), üç üyeli ve parola korumalı replica set'ler.
 
-The health check was run on a primary, a secondary, a standalone server, a member in `RECOVERING`, and without login. These findings were provoked and checked: lag, unreachable member, stale member, no primary, no spare member, even number of votes, short oplog, long query, idle transaction. The connection, cache, disk, queue, `w: 1` and feature compatibility findings were not provoked.
+| Ne | Nasıl denendi? | Denenmeyen |
+|---|---|---|
+| `health_check.js` | Birincil, ikincil, tek sunucu, `RECOVERING` durumundaki üye ve giriş yapmadan. Oluşturulan sorunlar: gecikme, ulaşılamayan üye, çok geride kalan üye, birincilin olmaması, yedek üye kalmaması, çift oy sayısı, kısa oplog, uzun sorgu, boşta duran transaction, geride kalan özellik uyumluluk sürümü | Bağlantı, önbellek, disk, kuyruk ve `w: 1` uyarıları |
+| `what_is_running.js` | Her sorun oluşturularak: index oluşturmayı ve bütün yazmaları durduran boş transaction, `fsyncLock`, ikincilleri bekleyen yazmalar, akış denetimi, yük altında index'siz sorgular, bilet bekleme (yalnızca 8.0'da görüldü), bir üye kapalıyken index oluşturma, yazma çakışmaları | Önbellek ve bağlantı sınırı satırları |
+| `index_review.js` | Her iki sürümde birincil ve ikincilde: kullanılmayan, gereksiz, ters yönlü, partial, unique, TTL, text ve collation index'leri, alışılmadık koleksiyon adı, eksik rol, giriş yapmadan | |
+| Yedekleme scriptleri | Database Tools 100.20.1 ile sürekli yazma altında; yanlış parola, eksik rol, dolu disk, yarım arşiv, aynı anda iki çalışma, oplog boşluğu, eksik oplog dosyası, tek sunucu, cron | Disk ve sanal makine snapshot'ları |
+| Runbook'lar | Her senaryo, doküman tek bir sürüm belirtmedikçe iki sürümde de uygulandı. İndex rehberindeki süreler 300.000 belgelik bir koleksiyondandır | |
 
-Every scenario in the runbook was carried out on both versions, unless the runbook names one. Not tested: Atlas, Ops Manager, sharded clusters, and the effect of SELinux and firewalls.
+Yükseltme, sürekli yazan ve okuyan bir uygulama altında 7.0.50'den 8.0.40'a yapıldı; geri dönüş yolları da denendi.
 
-The backup scripts were tested with MongoDB Database Tools 100.20.1 under a continuous write load, and with a wrong password, a missing role, a full disk, a truncated archive, two runs at once, a gap, a missing oplog file, a standalone server, and from cron. Snapshots of the disk or the virtual machine were not tested either.
-
-`what_is_running.js` was tested by creating each problem: an idle transaction that blocks an index build and all writes, `fsyncLock`, writes waiting for the secondaries, flow control, collection scans under load, waiting for tickets (seen on 8.0 only), an index build with a member down, and write conflicts. The cache and connection limit lines were not provoked.
-
-`index_review.js` was run on primaries and secondaries of both versions with unused, redundant, mirrored, partial, unique, TTL, text and collation indexes, an unusual collection name, a missing role and no login. The timings in the index guide come from a collection of 300,000 documents.
+Hiçbiri şu ortamlarda denenmedi: Atlas, Ops Manager, sharded cluster. SELinux ve güvenlik duvarının etkisine de bakılmadı.
