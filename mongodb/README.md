@@ -8,6 +8,8 @@ The scripts carry no comments; this file explains what they do, how to run them 
 | [replication/replica_set_runbook.md](replication/replica_set_runbook.md) | Runbook (in Turkish): installing a three-member replica set, planned maintenance, primary crash and rollback, adding and removing members, stale members, oplog size, loss of majority, application settings |
 | [performance/what_is_running.js](performance/what_is_running.js) | Watches the running operations for ten seconds and says what the server is busy with or waiting for |
 | [performance/slow_or_hung_runbook.md](performance/slow_or_hung_runbook.md) | Runbook (in Turkish): first response when MongoDB is slow or hung: lock chains, forgotten `fsyncLock`, waiting for secondaries, collection scans, index builds that never finish, write conflicts, connection limit, ending operations safely |
+| [performance/index_review.js](performance/index_review.js) | Collections that are read from start to end, indexes that are not used or that a longer index can replace |
+| [performance/index_guide.md](performance/index_guide.md) | Guide (in Turkish): finding slow queries, reading `explain`, choosing the order of the fields, why an index does not help, creating and removing indexes safely |
 | [backup/mongodump_backup.sh](backup/mongodump_backup.sh) | Full backup with `mongodump`, checks the archive and removes old backups only after a successful run |
 | [backup/oplog_backup.sh](backup/oplog_backup.sh) | Archives the oplog entries written since its last run, for point-in-time recovery |
 | [backup/oplog_collect.sh](backup/oplog_collect.sh) | Selects and joins the archived oplog files needed after a full backup, and stops at a gap |
@@ -95,6 +97,33 @@ The thresholds are constants at the top. Operations shorter than half a second c
 
 ---
 
+## index_review.js
+
+Read-only. Run it on **every member**: the usage counters belong to one member, and reads sent to secondaries are counted only there.
+
+```bash
+mongosh "mongodb://monitor@mongo1/?authSource=admin" --quiet --file index_review.js
+```
+
+It needs the roles `clusterMonitor` and `readAnyDatabase`; without them it stops with exit code `2`.
+
+1. Collections read from start to end, ordered by scans times documents
+2. Indexes not used on this member. `days_counted` is the age of the counter; it starts again after a restart and after hiding or unhiding the index
+3. Indexes that a longer index can replace, for example `{ a: 1 }` next to `{ a: 1, b: 1 }`. Unique, partial, sparse, TTL, collation, text and hidden indexes are never compared
+4. Collections with many indexes
+5. Largest indexes
+6. Ready `hideIndex` commands for the candidates. The script never runs them. Unique and TTL indexes are left out, because they do a job even when no query reads them. An index that section 3 names as a replacement is left out as well, so running all the commands never removes both
+
+| Constant | Default | |
+|---|---|---|
+| `DATABASES` | `[]` | Limit the review to these databases; empty means all |
+| `MIN_DAYS_OF_STATISTICS` | `7` | Warns when a counter is younger |
+| `MANY_INDEXES` | `10` | Section 4 |
+| `MIN_DOCUMENTS_FOR_SCANS` | `1000` | Smaller collections are left out of section 1; reading them whole is normal |
+| `TOP_N` / `MAX_COLLECTIONS` | `20` / `2000` | Rows per list, and the number of collections read |
+
+---
+
 ## Backup scripts
 
 They need a replica set (one member is enough), the MongoDB Database Tools, `gzip` and `flock`. Run them on a separate backup server. The connection comes from a file in the format of the `--config` option of `mongodump`, so the password never appears in the process list:
@@ -150,3 +179,5 @@ Every scenario in the runbook was carried out on both versions, unless the runbo
 The backup scripts were tested with MongoDB Database Tools 100.20.1 under a continuous write load, and with a wrong password, a missing role, a full disk, a truncated archive, two runs at once, a gap, a missing oplog file, a standalone server, and from cron. Snapshots of the disk or the virtual machine were not tested either.
 
 `what_is_running.js` was tested by creating each problem: an idle transaction that blocks an index build and all writes, `fsyncLock`, writes waiting for the secondaries, flow control, collection scans under load, waiting for tickets (seen on 8.0 only), an index build with a member down, and write conflicts. The cache and connection limit lines were not provoked.
+
+`index_review.js` was run on primaries and secondaries of both versions with unused, redundant, mirrored, partial, unique, TTL, text and collation indexes, an unusual collection name, a missing role and no login. The timings in the index guide come from a collection of 300,000 documents.
