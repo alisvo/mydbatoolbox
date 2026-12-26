@@ -46,6 +46,8 @@ function span(seconds) {
   return `${(s / 86400).toFixed(1)} days`;
 }
 
+const isTransaction = op => op.transaction && num(op.transaction.timeOpenMicros) > 0;
+
 function describe(command) {
   const hidden = ['lsid', '$clusterTime', '$db', '$readPreference', 'txnNumber'];
   const shown = Object.entries(command || {}).filter(([key]) => !hidden.includes(key));
@@ -261,9 +263,9 @@ section('6. Long operations and transactions', () => {
     ])
     .toArray()
     .map(o => ({
-      seconds: o.transaction ? Math.round(num(o.transaction.timeOpenMicros) / 1000000) : num(o.secs_running),
+      seconds: isTransaction(o) ? Math.round(num(o.transaction.timeOpenMicros) / 1000000) : num(o.secs_running),
       opid: o.opid || '',
-      what: o.type === 'idleSession' ? 'idle transaction' : o.transaction ? 'transaction' : o.op,
+      what: o.type === 'idleSession' ? 'idle transaction' : isTransaction(o) ? 'transaction' : o.op,
       namespace: o.ns || '',
       client: o.client || '',
       application: cut(o.appName || '', 25),

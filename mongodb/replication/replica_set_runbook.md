@@ -104,7 +104,7 @@ Dördüncü üyenin fazladan koruma getirmediğine dikkat edin. Bu yüzden oy sa
 | 1.2 | Hepsi | Ortak keyfile konur |
 | 1.3 | Hepsi | Yapılandırma yazılır, servis açılır |
 | 1.4 | Yalnızca `mongo1` | Replica set başlatılır |
-| 1.5 | Yalnızca `mongo1` | İlk kullanıcı oluşturulur |
+| 1.5 | Birincil | İlk kullanıcı oluşturulur |
 | 1.6 | Herhangi biri | Kontrol edilir |
 
 Başlamadan önce sunucuların birbirini **adıyla** bulabildiğinden ve 27017 portuna ulaşabildiğinden emin olun. Üyeleri IP ile değil adla tanımlayın: IP değişirse replica set yapılandırmasını da değiştirmeniz gerekir.
@@ -190,7 +190,15 @@ rs.initiate({
 
 ### 1.5 İlk kullanıcı
 
-📍 **`mongo1`, aynı `mongosh` oturumu.** Henüz hiç kullanıcı yokken MongoDB, sunucunun kendisinden bağlanan kişiye bir kullanıcı oluşturma izni verir. İlk kullanıcı oluşunca bu kapı kapanır.
+📍 **Birincil.** `rs.initiate` çalıştırdığınız sunucu birincil seçilmemiş olabilir. Önce kimin seçildiğine bakın:
+
+```js
+db.hello().primary
+```
+
+Başka bir sunucuyu gösteriyorsa **o sunucunun kendisinde** `mongosh` açıp devam edin; yoksa `not primary` hatası alırsınız.
+
+Henüz hiç kullanıcı yokken MongoDB, sunucunun kendisinden bağlanan kişiye bir kullanıcı oluşturma izni verir. İlk kullanıcı oluşunca bu kapı kapanır.
 
 ```js
 db.getSiblingDB("admin").createUser({ user: "admin", pwd: passwordPrompt(), roles: ["root"] })

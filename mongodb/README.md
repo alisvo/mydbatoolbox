@@ -6,6 +6,8 @@ The scripts carry no comments; this file explains what they do, how to run them 
 |---|---|
 | [monitoring/health_check.js](monitoring/health_check.js) | Read-only health check of one server and its replica set, with a list of findings at the top |
 | [replication/replica_set_runbook.md](replication/replica_set_runbook.md) | Runbook (in Turkish): installing a three-member replica set, planned maintenance, primary crash and rollback, adding and removing members, stale members, oplog size, loss of majority, application settings |
+| [performance/what_is_running.js](performance/what_is_running.js) | Watches the running operations for ten seconds and says what the server is busy with or waiting for |
+| [performance/slow_or_hung_runbook.md](performance/slow_or_hung_runbook.md) | Runbook (in Turkish): first response when MongoDB is slow or hung: lock chains, forgotten `fsyncLock`, waiting for secondaries, collection scans, index builds that never finish, write conflicts, connection limit, ending operations safely |
 | [backup/mongodump_backup.sh](backup/mongodump_backup.sh) | Full backup with `mongodump`, checks the archive and removes old backups only after a successful run |
 | [backup/oplog_backup.sh](backup/oplog_backup.sh) | Archives the oplog entries written since its last run, for point-in-time recovery |
 | [backup/oplog_collect.sh](backup/oplog_collect.sh) | Selects and joins the archived oplog files needed after a full backup, and stops at a gap |
@@ -70,6 +72,29 @@ It also reports: no primary, unreachable members, members in an unexpected state
 
 ---
 
+## what_is_running.js
+
+For the moment when something is wrong. Run it on the server with the problem, usually the primary:
+
+```bash
+mongosh "mongodb://monitor@mongo1/?authSource=admin" --quiet --file what_is_running.js
+```
+
+It only reads and needs the role `clusterMonitor`. Ending an operation needs more, for example `hostManager`; the script prints the command but never runs it.
+
+It looks at the running operations every half second for `SAMPLE_SEC` seconds (default `10`) and compares the server counters before and after. Output:
+
+- **Verdict**: what is stuck and which section shows it
+1. Load during the sample: operations per second and average latency, connections, lock queue, tickets, cache, write conflicts, lag of the secondaries
+2. What the active operations do, grouped by operation, collection, plan, wait and query shape. `average_active` is the average number running at the same time, so the top row takes the most time. Values in the shape are replaced by `?`
+3. Who blocks whom: from `lockInfo`, the operation or transaction at the start of the chain, not the ones that wait in between
+4. Longest running operations with their `opid`
+5. Open transactions, with a ready `killSessions` command for each
+
+The thresholds are constants at the top. Operations shorter than half a second can be missed in section 2; section 1 counts all of them.
+
+---
+
 ## Backup scripts
 
 They need a replica set (one member is enough), the MongoDB Database Tools, `gzip` and `flock`. Run them on a separate backup server. The connection comes from a file in the format of the `--config` option of `mongodump`, so the password never appears in the process list:
@@ -123,3 +148,5 @@ The health check was run on a primary, a secondary, a standalone server, a membe
 Every scenario in the runbook was carried out on both versions, unless the runbook names one. Not tested: Atlas, Ops Manager, sharded clusters, and the effect of SELinux and firewalls.
 
 The backup scripts were tested with MongoDB Database Tools 100.20.1 under a continuous write load, and with a wrong password, a missing role, a full disk, a truncated archive, two runs at once, a gap, a missing oplog file, a standalone server, and from cron. Snapshots of the disk or the virtual machine were not tested either.
+
+`what_is_running.js` was tested by creating each problem: an idle transaction that blocks an index build and all writes, `fsyncLock`, writes waiting for the secondaries, flow control, collection scans under load, waiting for tickets (seen on 8.0 only), an index build with a member down, and write conflicts. The cache and connection limit lines were not provoked.
