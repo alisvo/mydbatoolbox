@@ -14,6 +14,9 @@ Scriptlerin içinde açıklama satırı yoktur. Ne yaptıkları, nasıl çalış
 | Eksik ve gereksiz index'leri listelemek | [performance/index_review.js](performance/index_review.js) |
 | Disk neden doldu, yer nasıl geri alınır | [storage/disk_space_guide.md](storage/disk_space_guide.md) |
 | Yeri kaplayanları ve geri alınabilecek alanı listelemek | [storage/space_review.js](storage/space_review.js) |
+| Kullanıcı, rol, TLS, unutulan parola | [security/security_runbook.md](security/security_runbook.md) |
+| Sunucunun ne kadar açıkta olduğunu görmek | [security/security_review.js](security/security_review.js) |
+| Bir hata mesajının anlamını bulmak | [errors/error_guide.md](errors/error_guide.md) |
 | Yedek almak, geri yüklemek, silinen veriyi geri getirmek | [backup/backup_restore_runbook.md](backup/backup_restore_runbook.md) |
 | 7.0'dan 8.0'a yükseltmek ve gerekirse geri dönmek | [upgrade/upgrade_7_to_8_runbook.md](upgrade/upgrade_7_to_8_runbook.md) |
 
@@ -168,6 +171,27 @@ Büyük bir silmeden hemen sonra `reusable` düşük görünebilir. Yer birkaç 
 
 ---
 
+## security_review.js
+
+Sunucunun ne kadar açıkta olduğunu, kullanıcıları ve o an kimin bağlı olduğunu gösterir. **Her üyede** ayrı çalıştırın; ayarlar üyeye özeldir.
+
+```bash
+mongosh "mongodb://monitor@mongo1/?authSource=admin" --quiet --file security_review.js
+```
+
+`clusterMonitor` rolü gerekir. Kullanıcıları listelemek için ek bir rol ister; rolün tanımı [runbook'ta](security/security_runbook.md#1-durumu-görmek). Yoksa o bölümler "okunamadı" diye bildirilir, gerisi çalışır.
+
+1. Ayarlar: giriş zorunluluğu, üyelerin birbirini nasıl tanıdığı, TLS, sertifikanın bitiş tarihi, dinlenen adresler, giriş yöntemleri
+2. Kullanıcılar ve rolleri. `powerful` geniş yetkili rolleri işaretler, `allowed_from` adres kısıtlamasını gösterir
+3. Kendi tanımladığınız roller
+4. O an kimin, nereden, hangi uygulamayla bağlı olduğu. Sürücüler sunucuyu izlemek için girişsiz bağlantılar da açar, bu yüzden `(no login)` satırları her zaman görünür
+
+Bulgular: giriş zorunluluğunun ya da TLS'in kapalı olması, `transitionToAuth`'un açık kalması, bütün adreslerin dinlenmesi, süresi `CERTIFICATE_WARN_DAYS` (varsayılan `30`) günden az kalan sertifika, ikiden fazla `root` kullanıcısı, rolü olmayan kullanıcı.
+
+Çıkış kodları `health_check.js` ile aynıdır: `0` sorun yok, `1` uyarı, `2` kritik ya da yetki yok.
+
+---
+
 ## Yedekleme scriptleri
 
 Replica set (tek üyeli de olabilir), MongoDB Database Tools, `gzip` ve `flock` gerekir. Ayrı bir yedek sunucusunda çalıştırın.
@@ -236,6 +260,7 @@ MongoDB 7.0.50 ve 8.0.40 (Community, Rocky Linux 9 üzerinde `mongodb-org` paket
 | `what_is_running.js` | Her sorun oluşturularak: index oluşturmayı ve bütün yazmaları durduran boş transaction, `fsyncLock`, ikincilleri bekleyen yazmalar, akış denetimi, yük altında index'siz sorgular, bilet bekleme (yalnızca 8.0'da görüldü), bir üye kapalıyken index oluşturma, yazma çakışmaları | Önbellek ve bağlantı sınırı satırları |
 | `index_review.js` | Her iki sürümde birincil ve ikincilde: kullanılmayan, gereksiz, ters yönlü, partial, unique, TTL, text ve collation index'leri, alışılmadık koleksiyon adı, eksik rol, giriş yapmadan | |
 | `space_review.js` | Her iki sürümde birincil ve ikincilde, büyük bir silmeden sonra, diski dolmuş bir sunucuda, eksik rolle ve giriş yapmadan | |
+| `security_review.js` | Her iki sürümde: girişsiz çalışan, geçiş aşamasındaki, giriş zorunlu ve TLS'li sunucuda; süresi dolmak üzere olan sertifikayla; ek rolle ve onsuz; bütün adresleri dinleyen, çok sayıda `root` ve rolsüz kullanıcısı olan sunucuda | |
 | Yedekleme scriptleri | Database Tools 100.20.1 ile sürekli yazma altında; yanlış parola, eksik rol, dolu disk, yarım arşiv, aynı anda iki çalışma, oplog boşluğu, eksik oplog dosyası, tek sunucu, cron | Disk ve sanal makine snapshot'ları |
 | Runbook'lar | Her senaryo, doküman tek bir sürüm belirtmedikçe iki sürümde de uygulandı. İndex rehberindeki süreler 300.000 belgelik bir koleksiyondandır | |
 
